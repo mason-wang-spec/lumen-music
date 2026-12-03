@@ -70,7 +70,7 @@
 ### 开发模式
 
 ```bash
-git clone https://github.com/wangyaominde/lumen-music.git
+git clone https://github.com/mason-wang-spec/lumen-music.git
 cd lumen-music
 pnpm install
 pnpm dev      # server: :4477  web: :5173
