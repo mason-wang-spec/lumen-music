@@ -56,7 +56,9 @@ export function AlbumPage() {
   useEffect(() => {
     if (!album?.id || !album.has_cover) return setPalette(null);
     let cancelled = false;
-    extractPalette(coverUrl(album.id, true)).then(pal => {
+    // Use the 320px cached cover variant for palette sampling instead of
+    // fetching the multi-MB full-resolution original alongside audio streaming.
+    extractPalette(coverUrl(album.id, true, 320)).then(pal => {
       if (cancelled) return;
       setPalette({ p: pal.primary, s: pal.secondary });
     }).catch(() => {});

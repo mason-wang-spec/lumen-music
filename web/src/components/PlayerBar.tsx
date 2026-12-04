@@ -4,9 +4,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { coverUrl } from '../api';
 import { usePlayer } from '../store/player';
 import { useUI } from '../store/ui';
-import { qualityLabel } from '../lib/format';
 import { Cover } from './Cover';
 import { SeekBar, ProgressStrip } from './SeekBar';
+import { QualityBadge } from './QualityBadge';
 import {
   PlayIcon, PauseIcon, PrevIcon, NextIcon,
   ShuffleIcon, RepeatIcon, RepeatOneIcon,
@@ -190,9 +190,11 @@ export function PlayerBar() {
         </div>
 
         <div className="flex items-center gap-2 w-[300px] justify-end">
-          <span className="text-[10px] uppercase tracking-[0.16em] px-2 py-0.5 rounded-full border border-white/15" style={{ color: 'var(--color-fg-soft)' }}>
-            {qualityLabel({ lossless: track.lossless, codec: track.codec, bitrate: track.bitrate, bit_depth: track.bit_depth, sample_rate: track.sample_rate })}
-          </span>
+          <QualityBadge
+            track={track}
+            align="right"
+            className="text-[10px] uppercase tracking-[0.16em] px-2 py-0.5 text-[var(--color-fg-soft)]"
+          />
           <button className="btn-icon w-9 h-9" onClick={toggleQueue} aria-label="队列">
             <QueueIcon width={18} height={18} />
           </button>

@@ -6,12 +6,12 @@ import { usePlayer } from '../store/player';
 import { coverUrl } from '../api';
 import { Cover } from './Cover';
 import { SeekBar } from './SeekBar';
+import { QualityBadge } from './QualityBadge';
 import {
   ChevronDown, PlayIcon, PauseIcon, PrevIcon, NextIcon,
   ShuffleIcon, RepeatIcon, RepeatOneIcon, HeartIcon, ListIcon,
   VolumeIcon, MuteIcon
 } from './icons';
-import { qualityLabel } from '../lib/format';
 import { extractPalette, rgba } from '../lib/color';
 import { activeLrcIndex, parseLrc, type LrcLine } from '../lib/lrc';
 import { api } from '../api';
@@ -209,9 +209,11 @@ export function NowPlaying() {
                 </div>
 
                 <div className="mt-5 sm:mt-6 flex items-center justify-center flex-wrap gap-3 sm:gap-4 text-[12px]" style={{ color: 'rgba(255,255,255,0.7)' }}>
-                  <span className="px-2.5 py-1 rounded-full border border-white/15">
-                    {qualityLabel({ lossless: track.lossless, codec: track.codec, bitrate: track.bitrate, bit_depth: track.bit_depth, sample_rate: track.sample_rate })}
-                  </span>
+                  <QualityBadge
+                    track={track}
+                    align="center"
+                    className="px-2.5 py-1"
+                  />
                   <button
                     className="btn-icon w-9 h-9"
                     data-active={favorited}
