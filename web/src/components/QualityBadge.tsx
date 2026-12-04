@@ -16,7 +16,7 @@ export const QUALITY_OPTIONS: Array<{
     value: 'auto',
     label: '智能无损（推荐）',
     shortLabel: '智能无损',
-    desc: '始终保持原采样率与位深 Bit-exact 无损；移动网络下自动将 WAV/AIFF 等转为同规格 FLAC 省流'
+    desc: '始终保持原采样率与位深 Bit-exact 无损；移动网络下优先使用同规格 FLAC 省流（首次冷播直传原文件秒开，后台静默缓存 FLAC）'
   },
   {
     value: 'lossless',
@@ -55,6 +55,7 @@ export function QualityBadge({ track, className = '', align = 'right' }: Props) 
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const quality = usePlayer(s => s.quality);
   const activeQuality = usePlayer(s => s.activeQuality);
+  const flacPending = usePlayer(s => s.flacPending);
   const setQuality = usePlayer(s => s.setQuality);
   const { data: config } = useQuery({
     queryKey: ['config'],
@@ -83,6 +84,9 @@ export function QualityBadge({ track, className = '', align = 'right' }: Props) 
 
   const label = activeQualityLabel(track, activeQuality) || 'RAW';
   const posClass = align === 'center' ? 'left-1/2 -translate-x-1/2' : 'right-0';
+  const titleText = flacPending
+    ? '当前直传原始无损（后台缓存同规格 FLAC 中）· 点击切换音质'
+    : '点击切换串流音质';
 
   return (
     <div ref={wrapRef} className="relative inline-flex">
@@ -91,7 +95,7 @@ export function QualityBadge({ track, className = '', align = 'right' }: Props) 
         onClick={() => setOpen(o => !o)}
         aria-haspopup="menu"
         aria-expanded={open}
-        title="点击切换串流音质"
+        title={titleText}
         className={`rounded-full border border-white/15 hover:border-white/30 hover:bg-white/[0.06] transition cursor-pointer ${className}`}
       >
         {label}
@@ -103,7 +107,12 @@ export function QualityBadge({ track, className = '', align = 'right' }: Props) 
           style={{ background: 'rgba(18, 18, 22, 0.94)' }}
         >
           <div className="px-2.5 py-1.5 text-[11px] font-medium" style={{ color: 'var(--color-fg-mute)' }}>
-            串流音质（立即生效）
+            <div>串流音质（立即生效）</div>
+            {flacPending && (
+              <div className="text-[10px] font-normal mt-0.5 text-white/65">
+                当前曲目直传原始无损，后台正在缓存同规格 FLAC
+              </div>
+            )}
           </div>
           {QUALITY_OPTIONS.map(o => {
             const disabled = !!o.needsFfmpeg && !transcoding;

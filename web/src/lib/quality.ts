@@ -25,6 +25,8 @@ export interface NetworkSnapshot {
 
 export const PREFETCH_BYTES_CONSTRAINED = 512 * 1024;
 export const PREFETCH_BYTES_FAST = 1024 * 1024;
+export const WARM_NEXT_WINDOW_SEC = 45;
+export const PREFETCH_NEXT_WINDOW_SEC = 20;
 
 const BIT_EXACT_NON_FLAC_CODECS = new Set([
   'WAV', 'PCM', 'AIFF', 'ALAC', 'APE', 'MONKEY', "MONKEY'S AUDIO", 'WAVPACK', 'WV'
@@ -129,6 +131,45 @@ export function resolveEffectiveQuality(
   return resolveAutoQuality(opts.net, opts.track);
 }
 
+/**
+ * Decide whether to fire a zero-audio-byte `POST /api/stream/:id/warm` request
+ * so the server pre-transcodes the next track's bit-exact FLAC in the background
+ * before the current track ends.
+ *
+ * Works across all browsers (including iOS Safari, where partial 206 `fetch()`
+ * bytes are not shared with `<audio>`), transfers <100 B on the client network,
+ * and avoids starting background rclone reads if the active track is buffering.
+ */
+export function shouldWarmNextFlac(
+  net: NetworkSnapshot,
+  opts: {
+    isBuffering: boolean;
+    bufferedAheadSec: number;
+    remainingSec: number;
+    effectiveNextQuality: EffectiveQuality;
+    canTranscodeFlac: boolean;
+  }
+): boolean {
+  if (opts.effectiveNextQuality !== 'flac' || !opts.canTranscodeFlac) return false;
+  if (!Number.isFinite(opts.remainingSec) || opts.remainingSec <= 0 || opts.remainingSec >= WARM_NEXT_WINDOW_SEC) {
+    return false;
+  }
+  if (opts.isBuffering) return false;
+
+  const bufferedToEnd = opts.remainingSec <= opts.bufferedAheadSec + 0.5;
+  if (net.effectiveType === 'slow-2g' || net.effectiveType === '2g') {
+    return bufferedToEnd;
+  }
+  if (
+    net.saveData === true ||
+    net.effectiveType === '3g' ||
+    (net.downlink !== undefined && net.downlink > 0 && net.downlink < 2)
+  ) {
+    return bufferedToEnd || opts.bufferedAheadSec >= 8;
+  }
+  return bufferedToEnd || opts.bufferedAheadSec >= 5;
+}
+
 export function shouldPrefetchNext(
   net: NetworkSnapshot,
   opts: {
@@ -136,12 +177,24 @@ export function shouldPrefetchNext(
     bufferedAheadSec: number;
     effectiveNextQuality: EffectiveQuality;
     cachesPartialResponses: boolean;
+    remainingSec?: number;
+    nextFlacCached?: boolean;
   }
 ): { allow: boolean; rangeBytes: number } {
   if (!opts.cachesPartialResponses) return { allow: false, rangeBytes: 0 };
   if (!isSeekableQuality(opts.effectiveNextQuality)) return { allow: false, rangeBytes: 0 };
+  if (opts.effectiveNextQuality === 'flac' && opts.nextFlacCached === false) {
+    return { allow: false, rangeBytes: 0 };
+  }
   if (net.saveData === true) return { allow: false, rangeBytes: 0 };
-  if (opts.isBuffering || opts.bufferedAheadSec < 8) return { allow: false, rangeBytes: 0 };
+
+  const bufferedToEnd =
+    opts.remainingSec !== undefined &&
+    opts.remainingSec > 0 &&
+    opts.remainingSec <= opts.bufferedAheadSec + 0.5;
+  if (opts.isBuffering || (!bufferedToEnd && opts.bufferedAheadSec < 8)) {
+    return { allow: false, rangeBytes: 0 };
+  }
   if (
     net.effectiveType === 'slow-2g' ||
     net.effectiveType === '2g' ||

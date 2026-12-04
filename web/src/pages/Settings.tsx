@@ -194,7 +194,7 @@ function QualitySection() {
       <div className="mb-4">
         <div className="text-[15px] font-semibold">音质与带宽</div>
         <div className="text-[12px] mt-0.5" style={{ color: 'var(--color-fg-soft)' }}>
-          智能无损始终保持源文件 Bit-exact 无损（绝不降采样或降位深）；在移动网络下自动将 WAV/AIFF 等无损压缩为同规格 FLAC 省流，并结合 2 MiB 分段 Range 缓冲减少 4G 卡顿。切换后立即生效。
+          智能无损始终保持源文件 Bit-exact 无损（绝不降采样或降位深）；在移动网络下优先以同规格 FLAC 省流（未命中缓存时先直传原始无损秒开，后台单线程缓存 FLAC 供后续与切歌使用），并结合 2 MiB 分段 Range 缓冲减少卡顿。切换后立即生效。
         </div>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

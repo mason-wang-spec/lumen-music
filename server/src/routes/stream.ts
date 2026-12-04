@@ -1,4 +1,4 @@
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import { stat } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { extname } from 'node:path';
@@ -6,8 +6,18 @@ import { spawn } from 'node:child_process';
 import { db } from '../db.js';
 import { TRANSCODABLE_EXTENSIONS } from '../config.js';
 import { ffmpegPath, hasFfmpeg } from '../lib/ffmpeg.js';
-import { needsBitExactFlacTranscode, parseByteRange } from '../lib/stream-utils.js';
-import { getCachedBitExactFlac } from '../lib/stream-cache.js';
+import {
+  StreamVariantPinStore,
+  formatStreamEtag,
+  needsBitExactFlacTranscode,
+  parseByteRange,
+  type LosslessVariant
+} from '../lib/stream-utils.js';
+import {
+  peekCachedBitExactFlac,
+  scheduleBitExactFlacTranscode,
+  type FlacCacheOptions
+} from '../lib/stream-cache.js';
 
 const MIME: Record<string, string> = {
   '.flac': 'audio/flac',
@@ -29,24 +39,154 @@ const MIME: Record<string, string> = {
 
 const TRANSCODABLE = TRANSCODABLE_EXTENSIONS;
 
-export const streamRoutes: FastifyPluginAsync = async (app) => {
+interface TrackStreamRow {
+  path: string;
+  bitrate: number | null;
+  sample_rate: number | null;
+  bit_depth: number | null;
+  duration: number | null;
+}
+
+export interface StreamRoutesOptions {
+  flacCache?: FlacCacheOptions;
+}
+
+function deriveClientKey(req: FastifyRequest): string {
+  const sessionCookie = (req as any).cookies?.lumen_session;
+  if (typeof sessionCookie === 'string' && sessionCookie.length > 0) {
+    return `c:${sessionCookie}`;
+  }
+  return `ip:${req.ip ?? 'local'}|${req.headers['user-agent'] ?? ''}`;
+}
+
+export const streamRoutes: FastifyPluginAsync<StreamRoutesOptions> = async (app, pluginOpts) => {
+  const flacOpts = pluginOpts?.flacCache;
+  const pinStore = new StreamVariantPinStore();
+
+  const lookupTrack = (rawId: string): { id: number; track: TrackStreamRow } | null => {
+    const id = Number(rawId);
+    if (!Number.isFinite(id)) return null;
+    const track = db.prepare(
+      'SELECT path, bitrate, sample_rate, bit_depth, duration FROM tracks WHERE id = ?'
+    ).get(id) as TrackStreamRow | undefined;
+    if (!track) return null;
+    return { id, track };
+  };
+
+  const canTranscodeBitExactFlac = (track: TrackStreamRow, ext: string, fileSize: number): boolean =>
+    hasFfmpeg() &&
+    needsBitExactFlacTranscode({
+      ext,
+      bitDepth: track.bit_depth,
+      sampleRate: track.sample_rate,
+      bitrate: track.bitrate,
+      fileSize,
+      duration: track.duration
+    });
+
   // Lets the client decide whether requesting transcoded streams is useful.
   app.get('/api/config', async () => ({ transcoding: hasFfmpeg() }));
 
-  app.get<{ Params: { id: string }; Querystring: { quality?: string; t?: string } }>(
+  // Lightweight variant inspection / session-consistent check so the UI badge
+  // truthfully reflects whether an active `quality=flac` playback is streaming
+  // cached bit-exact FLAC (`flac`) or raw original lossless (`lossless`).
+  app.get<{ Params: { id: string }; Querystring: { quality?: string; sid?: string } }>(
+    '/api/stream/:id/variant',
+    async (req, reply) => {
+      const found = lookupTrack(req.params.id);
+      if (!found) return reply.code(404).send({ error: 'Not found' });
+      const { id, track } = found;
+
+      let stats;
+      try {
+        stats = await stat(track.path);
+      } catch {
+        return reply.code(404).send({ error: 'File missing on disk' });
+      }
+      const ext = extname(track.path).toLowerCase();
+      reply.header('Cache-Control', 'no-store');
+
+      const quality = req.query.quality;
+      if ((quality === 'aac256' || quality === 'aac128') && hasFfmpeg() && TRANSCODABLE.has(ext)) {
+        return { quality, eligible: false, cached: false };
+      }
+
+      const eligible = canTranscodeBitExactFlac(track, ext, stats.size);
+      if (quality === 'flac' && eligible) {
+        const cached = await peekCachedBitExactFlac(id, stats, flacOpts);
+        if (req.query.sid) {
+          const rawEtag = formatStreamEtag('lossless', stats.size, stats.mtimeMs);
+          const flacEtag = cached ? formatStreamEtag('flac', cached.size, stats.mtimeMs) : null;
+          const resolved = pinStore.resolve({
+            trackId: id,
+            srcMtimeMs: stats.mtimeMs,
+            rawEtag,
+            flacAvailable: Boolean(cached),
+            flacEtag,
+            sid: req.query.sid,
+            clientKey: deriveClientKey(req)
+          });
+          if (!cached) {
+            void scheduleBitExactFlacTranscode(id, track.path, stats, flacOpts);
+          }
+          return {
+            quality: resolved.variant,
+            eligible: true,
+            cached: Boolean(cached)
+          };
+        }
+        return {
+          quality: cached ? 'flac' : 'lossless',
+          eligible: true,
+          cached: Boolean(cached)
+        };
+      }
+
+      return { quality: 'lossless', eligible, cached: false };
+    }
+  );
+
+  // Zero-audio-byte next-track cache warmer: triggers background bit-exact FLAC
+  // caching before track transition without downloading the WAV to the browser.
+  app.post<{ Params: { id: string } }>(
+    '/api/stream/:id/warm',
+    async (req, reply) => {
+      const found = lookupTrack(req.params.id);
+      if (!found) return reply.code(404).send({ error: 'Not found' });
+      const { id, track } = found;
+
+      let stats;
+      try {
+        stats = await stat(track.path);
+      } catch {
+        return reply.code(404).send({ error: 'File missing on disk' });
+      }
+      const ext = extname(track.path).toLowerCase();
+      reply.header('Cache-Control', 'no-store');
+
+      if (!canTranscodeBitExactFlac(track, ext, stats.size)) {
+        return { ok: true as const, eligible: false, status: 'passthrough' as const, quality: 'lossless' as const };
+      }
+
+      const cached = await peekCachedBitExactFlac(id, stats, flacOpts);
+      if (cached) {
+        return { ok: true as const, eligible: true, status: 'cached' as const, quality: 'flac' as const };
+      }
+
+      void scheduleBitExactFlacTranscode(id, track.path, stats, flacOpts);
+      return { ok: true as const, eligible: true, status: 'warming' as const, quality: 'lossless' as const };
+    }
+  );
+
+  app.get<{
+    Params: { id: string };
+    Querystring: { quality?: string; variant?: string; sid?: string; t?: string };
+  }>(
     '/api/stream/:id',
     async (req, reply) => {
-      const id = Number(req.params.id);
-      const track = db.prepare(
-        'SELECT path, bitrate, sample_rate, bit_depth, duration FROM tracks WHERE id = ?'
-      ).get(id) as {
-        path: string;
-        bitrate: number | null;
-        sample_rate: number | null;
-        bit_depth: number | null;
-        duration: number | null;
-      } | undefined;
-      if (!track) return reply.code(404).send({ error: 'Not found' });
+      const found = lookupTrack(req.params.id);
+      if (!found) return reply.code(404).send({ error: 'Not found' });
+      const { id, track } = found;
 
       let stats;
       try {
@@ -127,65 +267,76 @@ export const streamRoutes: FastifyPluginAsync = async (app) => {
         }
       }
 
-      // Bit-exact lossless FLAC (`quality=flac`): converts uncompressed PCM
-      // (WAV/AIFF) and non-FLAC integer-PCM lossless formats (ALAC/APE/WV,
-      // <=24-bit) — plus bloated FLACs with multi-MB embedded cover art — into
-      // a cached, Range-seekable FLAC preserving exact source bit depth and
-      // sample rate. Standard FLAC, DSD, and >24-bit sources pass straight through.
+      // Bit-exact lossless FLAC (`quality=flac`):
+      // - Warm hit: immediately serves the cached bit-exact FLAC.
+      // - Cold miss: NEVER blocks waiting for ffmpeg. Schedules background
+      //   single-thread transcoding, pins this in-flight playback session to
+      //   the raw lossless file so subsequent Range requests cannot mix WAV
+      //   and FLAC bytes mid-song, and immediately serves bounded 2 MiB chunks
+      //   of the original lossless file.
       let servePath = track.path;
-      let serveStats = stats;
+      let total = stats.size;
       let contentType = MIME[ext] ?? 'application/octet-stream';
-      let servedQuality: 'lossless' | 'flac' = 'lossless';
+      let servedQuality: LosslessVariant = 'lossless';
+      let isColdFlacFallback = false;
+      let ignoreRange = false;
+
+      const rawEtag = formatStreamEtag('lossless', stats.size, stats.mtimeMs);
+      const explicitVariant = req.query.variant;
+      const eligibleForFlac = canTranscodeBitExactFlac(track, ext, stats.size);
+      const ifRangeHeader = typeof req.headers['if-range'] === 'string' ? req.headers['if-range'] : undefined;
 
       if (
-        quality === 'flac' &&
-        hasFfmpeg() &&
-        needsBitExactFlacTranscode({
-          ext,
-          bitDepth: track.bit_depth,
-          sampleRate: track.sample_rate,
-          bitrate: track.bitrate,
-          fileSize: stats.size,
-          duration: track.duration
-        })
+        eligibleForFlac &&
+        (quality === 'flac' || explicitVariant === 'flac') &&
+        explicitVariant !== 'raw' &&
+        explicitVariant !== 'lossless'
       ) {
-        const cached = await getCachedBitExactFlac(id, track.path, stats);
-        if (cached) {
-          try {
-            serveStats = await stat(cached);
-            servePath = cached;
-            contentType = 'audio/flac';
-            servedQuality = 'flac';
-          } catch {
-            // Cached file vanished concurrently — fall back to original file.
-          }
+        const cached = await peekCachedBitExactFlac(id, stats, flacOpts);
+        const flacEtag = cached ? formatStreamEtag('flac', cached.size, stats.mtimeMs) : null;
+
+        const resolved = pinStore.resolve({
+          trackId: id,
+          srcMtimeMs: stats.mtimeMs,
+          rawEtag,
+          flacAvailable: Boolean(cached),
+          flacEtag,
+          explicitVariant,
+          sid: req.query.sid,
+          clientKey: deriveClientKey(req),
+          rangeHeader: req.headers.range,
+          ifRangeHeader
+        });
+
+        ignoreRange = resolved.ignoreRange;
+
+        if (!cached) {
+          void scheduleBitExactFlacTranscode(id, track.path, stats, flacOpts);
         }
+
+        if (resolved.variant === 'flac' && cached) {
+          servePath = cached.path;
+          total = cached.size;
+          contentType = 'audio/flac';
+          servedQuality = 'flac';
+        } else {
+          isColdFlacFallback = true;
+        }
+      } else if (req.headers.range && ifRangeHeader && ifRangeHeader.trim() !== rawEtag) {
+        ignoreRange = true;
       }
 
-      const total = serveStats.size;
-
-      // ETag tied to (quality, served size, source mtime) — stays stable across
-      // LRU touches on cached flac files (so browser Range `If-Range` and
-      // `If-None-Match` cache hits work), while still invalidating whenever
-      // the underlying source file changes or a different tier is served.
-      const etag = `"${servedQuality}-${serveStats.size.toString(36)}-${Math.floor(stats.mtimeMs).toString(36)}"`;
+      const etag = formatStreamEtag(servedQuality, total, stats.mtimeMs);
       if (req.headers['if-none-match'] === etag && !req.headers.range) {
         return reply.code(304).send();
       }
       reply.header('ETag', etag);
       reply.header('X-Lumen-Quality', servedQuality);
-      // Just enough freshness for the next-track prefetch (fired <20s before
-      // the transition) to be reused without a revalidation round trip. Kept
-      // short because within max-age the browser never consults the ETag — a
-      // replaced file would keep serving stale bytes for the whole window.
-      reply.header('Cache-Control', 'private, max-age=3600');
+      // Cold `quality=flac` fallback responses use `private, no-cache` so the
+      // browser keeps its media buffer for the active song without caching WAV
+      // chunks across future plays once the background FLAC finishes.
+      reply.header('Cache-Control', isColdFlacFallback ? 'private, no-cache' : 'private, max-age=3600');
 
-      // Destroy the file read stream IF the response gets cut off before
-      // completion (browser cancels mid-track, etc.). Crucially, do NOT destroy
-      // when the response finishes successfully — `reply.raw.writableFinished`
-      // distinguishes the two. Earlier we hooked req.raw 'close' which also
-      // fires on successful completion, occasionally truncating the response
-      // and surfacing as "Load failed" in the audio element.
       const attachAbortCleanup = (s: NodeJS.ReadableStream) => {
         const onClose = () => {
           if (!reply.raw.writableFinished && !(s as any).destroyed) {
@@ -196,7 +347,8 @@ export const streamRoutes: FastifyPluginAsync = async (app) => {
         return s;
       };
 
-      const parsedRange = parseByteRange(req.headers.range, total);
+      const effectiveRange = ignoreRange ? undefined : req.headers.range;
+      const parsedRange = parseByteRange(effectiveRange, total);
       if (parsedRange.kind === 'unsatisfiable') {
         reply.code(416);
         reply.header('Content-Range', `bytes */${total}`);
