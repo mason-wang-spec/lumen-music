@@ -16,33 +16,26 @@ export const QUALITY_OPTIONS: Array<{
     value: 'auto',
     label: '智能无损（推荐）',
     shortLabel: '智能无损',
-    desc: 'Wi-Fi 原始无损；4G 优先标准无损 FLAC (16-bit)，弱网/卡顿时自动降码率'
+    desc: '始终保持原采样率与位深 Bit-exact 无损；移动网络下自动将 WAV/AIFF 等转为同规格 FLAC 省流'
   },
   {
     value: 'lossless',
-    label: '原始无损',
-    shortLabel: '原始无损',
-    desc: '始终直传原始文件，绝不转码或降采样'
-  },
-  {
-    value: 'flac16',
-    label: '标准无损 FLAC 16-bit',
-    shortLabel: 'FLAC 16-bit',
-    desc: '将 Hi-Res / WAV 转为 16-bit FLAC（约 800 kbps），保留无损且省流 45–85%',
-    needsFfmpeg: true
+    label: '原始文件直传',
+    shortLabel: '原始直传',
+    desc: '始终直传原始文件，绝不转码'
   },
   {
     value: 'aac256',
-    label: '高品质 AAC 256kbps',
+    label: '高品质 AAC 256kbps（有损）',
     shortLabel: 'AAC 256k',
-    desc: '接近无损听感，流量大幅降低，4G 流畅',
+    desc: '手动切换，大幅省流，适合极弱网',
     needsFfmpeg: true
   },
   {
     value: 'aac128',
-    label: '省流 AAC 128kbps',
+    label: '省流 AAC 128kbps（有损）',
     shortLabel: 'AAC 128k',
-    desc: '弱网 / 车载最省流量',
+    desc: '手动切换，弱网 / 车载最省流量',
     needsFfmpeg: true
   }
 ];
@@ -54,15 +47,14 @@ interface Props {
 }
 
 /**
- * Displays the actual streaming quality (never hides an adaptive step-down)
- * and lets the listener switch quality immediately without leaving the player.
+ * Displays the actual streaming quality and lets the listener switch quality
+ * immediately without leaving the player.
  */
 export function QualityBadge({ track, className = '', align = 'right' }: Props) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const quality = usePlayer(s => s.quality);
   const activeQuality = usePlayer(s => s.activeQuality);
-  const adaptiveReason = usePlayer(s => s.adaptiveReason);
   const setQuality = usePlayer(s => s.setQuality);
   const { data: config } = useQuery({
     queryKey: ['config'],
@@ -89,7 +81,7 @@ export function QualityBadge({ track, className = '', align = 'right' }: Props) 
     };
   }, [open]);
 
-  const label = activeQualityLabel(track, activeQuality, adaptiveReason) || 'RAW';
+  const label = activeQualityLabel(track, activeQuality) || 'RAW';
   const posClass = align === 'center' ? 'left-1/2 -translate-x-1/2' : 'right-0';
 
   return (

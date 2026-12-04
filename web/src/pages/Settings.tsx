@@ -194,7 +194,7 @@ function QualitySection() {
       <div className="mb-4">
         <div className="text-[15px] font-semibold">音质与带宽</div>
         <div className="text-[12px] mt-0.5" style={{ color: 'var(--color-fg-soft)' }}>
-          智能无损在 Wi-Fi 下直传原始文件，4G/移动网络优先使用标准无损 FLAC (16-bit)，弱网卡顿时自动降码率；也可锁定「原始无损」绝不转码。切换后立即生效，也可在播放栏音质标签上随时切换。
+          智能无损始终保持源文件 Bit-exact 无损（绝不降采样或降位深）；在移动网络下自动将 WAV/AIFF 等无损压缩为同规格 FLAC 省流，并结合 2 MiB 分段 Range 缓冲减少 4G 卡顿。切换后立即生效。
         </div>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -208,8 +208,6 @@ function QualitySection() {
               onClick={() => setQuality(o.value)}
               aria-pressed={selected}
               className={`text-left px-3 py-2.5 rounded-lg border transition disabled:opacity-40 disabled:cursor-not-allowed ${
-                o.value === 'auto' ? 'sm:col-span-2 ' : ''
-              }${
                 selected ? 'border-white/40 bg-white/[0.06]' : 'border-white/10 hover:bg-white/[0.04]'
               }`}
             >

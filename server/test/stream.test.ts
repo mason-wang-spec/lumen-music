@@ -1,7 +1,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Fastify from 'fastify';
@@ -13,9 +13,8 @@ process.env.LUMEN_DATA_DIR = dataDir;
 
 const {
   MAX_OPEN_RANGE_BYTES,
-  needsFlac16Transcode,
-  parseByteRange,
-  pickFlac16SampleRate
+  needsBitExactFlacTranscode,
+  parseByteRange
 } = await import('../src/lib/stream-utils.js');
 
 describe('stream-utils', () => {
@@ -67,37 +66,37 @@ describe('stream-utils', () => {
     });
   });
 
-  describe('pickFlac16SampleRate', () => {
-    it('preserves clean integer decimation ratios', () => {
-      assert.equal(pickFlac16SampleRate(96_000), 48_000);
-      assert.equal(pickFlac16SampleRate(192_000), 48_000);
-      assert.equal(pickFlac16SampleRate(384_000), 48_000);
-      assert.equal(pickFlac16SampleRate(88_200), 44_100);
-      assert.equal(pickFlac16SampleRate(176_400), 44_100);
-      assert.equal(pickFlac16SampleRate(2_822_400), 44_100); // DSD64
-      assert.equal(pickFlac16SampleRate(48_000), 48_000);
-      assert.equal(pickFlac16SampleRate(44_100), 44_100);
-      assert.equal(pickFlac16SampleRate(null), 44_100);
-    });
-  });
-
-  describe('needsFlac16Transcode', () => {
-    it('always transcodes uncompressed and non-FLAC lossless formats', () => {
-      assert.equal(needsFlac16Transcode({ ext: '.wav', bitDepth: 16, sampleRate: 44100 }), true);
-      assert.equal(needsFlac16Transcode({ ext: '.aiff', bitDepth: 16, sampleRate: 44100 }), true);
-      assert.equal(needsFlac16Transcode({ ext: '.alac', bitDepth: 16, sampleRate: 44100 }), true);
-      assert.equal(needsFlac16Transcode({ ext: '.dsf', bitDepth: 1, sampleRate: 2822400 }), true);
+  describe('needsBitExactFlacTranscode', () => {
+    it('transcodes bit-exact PCM lossless formats up to 24-bit', () => {
+      assert.equal(needsBitExactFlacTranscode({ ext: '.wav', bitDepth: 16, sampleRate: 44100 }), true);
+      assert.equal(needsBitExactFlacTranscode({ ext: '.wav', bitDepth: 24, sampleRate: 96000 }), true);
+      assert.equal(needsBitExactFlacTranscode({ ext: '.aiff', bitDepth: 24, sampleRate: 192000 }), true);
+      assert.equal(needsBitExactFlacTranscode({ ext: '.alac', bitDepth: 24, sampleRate: 96000 }), true);
+      assert.equal(needsBitExactFlacTranscode({ ext: '.ape', bitDepth: 16, sampleRate: 44100 }), true);
+      assert.equal(needsBitExactFlacTranscode({ ext: '.wv', bitDepth: 24, sampleRate: 88200 }), true);
     });
 
-    it('transcodes Hi-Res FLAC (>16-bit or >48kHz)', () => {
-      assert.equal(needsFlac16Transcode({ ext: '.flac', bitDepth: 24, sampleRate: 96000 }), true);
-      assert.equal(needsFlac16Transcode({ ext: '.flac', bitDepth: 24, sampleRate: 44100 }), true);
-      assert.equal(needsFlac16Transcode({ ext: '.flac', bitDepth: 16, sampleRate: 96000 }), true);
+    it('never transcodes DSD or >24-bit PCM (not bit-exact in standard FLAC)', () => {
+      assert.equal(needsBitExactFlacTranscode({ ext: '.dsf', bitDepth: 1, sampleRate: 2822400 }), false);
+      assert.equal(needsBitExactFlacTranscode({ ext: '.dff', bitDepth: 1, sampleRate: 5644800 }), false);
+      assert.equal(needsBitExactFlacTranscode({ ext: '.wav', bitDepth: 32, sampleRate: 96000 }), false);
+      assert.equal(needsBitExactFlacTranscode({ ext: '.wv', bitDepth: 32, sampleRate: 48000 }), false);
     });
 
-    it('passes standard 16-bit <=48kHz FLAC straight through', () => {
+    it('passes normal 16-bit and 24-bit FLAC straight through untouched', () => {
       assert.equal(
-        needsFlac16Transcode({
+        needsBitExactFlacTranscode({
+          ext: '.flac',
+          bitDepth: 24,
+          sampleRate: 96000,
+          bitrate: 3_000_000,
+          fileSize: 90 * 1024 * 1024,
+          duration: 240
+        }),
+        false
+      );
+      assert.equal(
+        needsBitExactFlacTranscode({
           ext: '.flac',
           bitDepth: 16,
           sampleRate: 44100,
@@ -109,12 +108,12 @@ describe('stream-utils', () => {
       );
     });
 
-    it('transcodes standard FLAC with bloated embedded art (avg >1.2 Mbps)', () => {
+    it('re-packs FLAC carrying substantial non-audio bloat (multi-MB embedded cover art)', () => {
       assert.equal(
-        needsFlac16Transcode({
+        needsBitExactFlacTranscode({
           ext: '.flac',
-          bitDepth: 16,
-          sampleRate: 44100,
+          bitDepth: 24,
+          sampleRate: 96000,
           bitrate: 850_000,
           fileSize: 20 * 1024 * 1024,
           duration: 30
@@ -124,25 +123,26 @@ describe('stream-utils', () => {
     });
 
     it('never transcodes lossy files', () => {
-      assert.equal(needsFlac16Transcode({ ext: '.mp3', bitrate: 320_000 }), false);
-      assert.equal(needsFlac16Transcode({ ext: '.m4a', bitrate: 256_000 }), false);
-      assert.equal(needsFlac16Transcode({ ext: '.opus', bitrate: 160_000 }), false);
+      assert.equal(needsBitExactFlacTranscode({ ext: '.mp3', bitrate: 320_000 }), false);
+      assert.equal(needsBitExactFlacTranscode({ ext: '.m4a', bitrate: 256_000 }), false);
+      assert.equal(needsBitExactFlacTranscode({ ext: '.opus', bitrate: 160_000 }), false);
     });
   });
 });
 
-describe('stream route + flac16 cache integration', () => {
+describe('stream route + bit-exact flac cache integration', () => {
   const wavPath = path.join(workDir, 'hires-24-96.wav');
-  const flacPath = path.join(workDir, 'cd-16-44.flac');
+  const flacPath = path.join(workDir, 'hires-24-96.flac');
   let app: ReturnType<typeof Fastify>;
   let wavTrackId = 0;
   let flacTrackId = 0;
   let wavSize = 0;
   let flacSize = 0;
+  let wavPcmMd5 = '';
 
   before(async () => {
     // Generate a 5s 24-bit 96kHz stereo WAV (~2.88 MB, > default 2 MiB chunk cap)
-    // and a 3s 16-bit 44.1kHz stereo FLAC using ffmpeg.
+    // and a 3s 24-bit 96kHz stereo FLAC using ffmpeg.
     execFileSync('ffmpeg', [
       '-hide_banner', '-loglevel', 'error', '-y',
       '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=96000:duration=5',
@@ -150,11 +150,15 @@ describe('stream route + flac16 cache integration', () => {
     ]);
     execFileSync('ffmpeg', [
       '-hide_banner', '-loglevel', 'error', '-y',
-      '-f', 'lavfi', '-i', 'sine=frequency=523:sample_rate=44100:duration=3',
-      '-ac', '2', '-c:a', 'flac', '-sample_fmt', 's16', flacPath
+      '-f', 'lavfi', '-i', 'sine=frequency=523:sample_rate=96000:duration=3',
+      '-ac', '2', '-c:a', 'flac', '-sample_fmt', 's32', '-bits_per_raw_sample', '24', flacPath
     ]);
     wavSize = statSync(wavPath).size;
     flacSize = statSync(flacPath).size;
+    wavPcmMd5 = execFileSync('ffmpeg', [
+      '-hide_banner', '-loglevel', 'error',
+      '-i', wavPath, '-f', 'md5', '-c:a', 'pcm_s24le', '-'
+    ], { encoding: 'utf8' }).trim();
 
     const { db } = await import('../src/db.js');
     const { streamRoutes } = await import('../src/routes/stream.js');
@@ -172,7 +176,7 @@ describe('stream route + flac16 cache integration', () => {
       wavPath, 'Hi-Res WAV', 5, 'PCM', 4_608_000, 96_000, 24, wavSize, now, now
     ).lastInsertRowid);
     flacTrackId = Number(insertTrack.run(
-      flacPath, 'Standard FLAC', 3, 'FLAC', 200_000, 44_100, 16, flacSize, now, now
+      flacPath, 'Hi-Res FLAC', 3, 'FLAC', 1_800_000, 96_000, 24, flacSize, now, now
     ).lastInsertRowid);
 
     app = Fastify();
@@ -221,43 +225,73 @@ describe('stream route + flac16 cache integration', () => {
     assert.equal(bad.headers['content-range'], `bytes */${wavSize}`);
   });
 
-  it('transcodes 24/96 WAV to cached seekable 16-bit FLAC on quality=flac16', async () => {
+  it('transcodes 24/96 WAV to bit-exact cached 24/96 FLAC on quality=flac', async () => {
     const first = await app.inject({
       method: 'GET',
-      url: `/api/stream/${wavTrackId}?quality=flac16`,
+      url: `/api/stream/${wavTrackId}?quality=flac`,
       headers: { range: 'bytes=0-' }
     });
     assert.equal(first.statusCode, 206);
     assert.equal(first.headers['content-type'], 'audio/flac');
     assert.equal(first.headers['accept-ranges'], 'bytes');
-    assert.equal(first.headers['x-lumen-quality'], 'flac16');
+    assert.equal(first.headers['x-lumen-quality'], 'flac');
     const cr = String(first.headers['content-range']);
     const totalMatch = cr.match(/\/(\d+)$/);
     assert.ok(totalMatch);
     const cachedFlacSize = Number(totalMatch[1]);
-    assert.ok(cachedFlacSize < wavSize * 0.5, `expected flac16 (${cachedFlacSize}) << raw WAV (${wavSize})`);
-    // Starts with FLAC magic bytes "fLaC"
+    assert.ok(cachedFlacSize < wavSize, `expected flac (${cachedFlacSize}) < raw WAV (${wavSize})`);
     assert.equal(first.rawPayload.subarray(0, 4).toString('ascii'), 'fLaC');
 
-    // Second request reuses cached file and supports ETag 304
-    const etag = String(first.headers['etag']);
-    const second = await app.inject({
+    // Fetch full cached FLAC (no Range) and verify bit-depth, sample rate, and decoded PCM MD5
+    const full = await app.inject({
       method: 'GET',
-      url: `/api/stream/${wavTrackId}?quality=flac16`,
+      url: `/api/stream/${wavTrackId}?quality=flac`
+    });
+    assert.equal(full.statusCode, 200);
+    const outFlac = path.join(workDir, 'served.flac');
+    writeFileSync(outFlac, full.rawPayload);
+
+    const probeOut = execFileSync('ffprobe', [
+      '-v', 'error', '-select_streams', 'a:0',
+      '-show_entries', 'stream=codec_name,sample_rate,bits_per_raw_sample,channels',
+      '-of', 'csv=p=0', outFlac
+    ], { encoding: 'utf8' }).trim();
+    assert.equal(probeOut, 'flac,96000,2,24');
+
+    const servedMd5 = execFileSync('ffmpeg', [
+      '-hide_banner', '-loglevel', 'error',
+      '-i', outFlac, '-f', 'md5', '-c:a', 'pcm_s24le', '-'
+    ], { encoding: 'utf8' }).trim();
+    assert.equal(servedMd5, wavPcmMd5, 'decoded PCM must be bit-exact with source WAV');
+
+    // ETag stays stable across cache hits and supports 304
+    const etag = String(first.headers['etag']);
+    const notMod = await app.inject({
+      method: 'GET',
+      url: `/api/stream/${wavTrackId}?quality=flac`,
       headers: { 'if-none-match': etag }
     });
-    assert.equal(second.statusCode, 304);
+    assert.equal(notMod.statusCode, 304);
   });
 
-  it('passes standard 16/44.1 FLAC straight through on quality=flac16 without transcoding', async () => {
+  it('passes 24/96 FLAC straight through on quality=flac and never downconverts on legacy quality=flac16', async () => {
     const res = await app.inject({
       method: 'GET',
-      url: `/api/stream/${flacTrackId}?quality=flac16`,
+      url: `/api/stream/${flacTrackId}?quality=flac`,
       headers: { range: 'bytes=0-' }
     });
     assert.equal(res.statusCode, 206);
     assert.equal(res.headers['content-type'], 'audio/flac');
     assert.equal(res.headers['x-lumen-quality'], 'lossless');
     assert.equal(res.headers['content-range'], `bytes 0-${flacSize - 1}/${flacSize}`);
+
+    const legacy = await app.inject({
+      method: 'GET',
+      url: `/api/stream/${wavTrackId}?quality=flac16`,
+      headers: { range: 'bytes=0-' }
+    });
+    assert.equal(legacy.statusCode, 206);
+    assert.equal(legacy.headers['x-lumen-quality'], 'lossless');
+    assert.equal(legacy.headers['content-type'], 'audio/wav');
   });
 });

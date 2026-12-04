@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { DATA_DIR } from '../config.js';
 import { ffmpegPath, hasFfmpeg } from './ffmpeg.js';
-import { pickFlac16SampleRate } from './stream-utils.js';
 
 const DEFAULT_CACHE_MB = 512;
 const FFMPEG_MAX_CONCURRENT = 2;
@@ -95,31 +94,30 @@ async function evictCacheIfNeeded(cacheDir: string, maxBytes: number, keepName: 
   }
 }
 
-export interface Flac16CacheOptions {
+export interface FlacCacheOptions {
   cacheDir?: string;
   maxBytes?: number;
 }
 
 /**
- * Return the path to a cached 16-bit CD-quality FLAC file for `trackId`,
- * generating it on demand with ffmpeg if not yet cached.
+ * Return the path to a cached, bit-exact FLAC file for `trackId`, generating
+ * it on demand with ffmpeg if not yet cached.
  *
- * Unlike piped ADTS transcoding, serving a cached `.flac` file preserves full
- * `Content-Length`, `Accept-Ranges: bytes`, ETag caching, and native iOS
- * Safari / Chromium seeking without re-running ffmpeg on seeks or reconnects.
+ * Preserves exact source bit depth and sample rate (no `-sample_fmt` or `-ar`
+ * downconversion), strips embedded artwork, and keeps full `Content-Length`,
+ * `Accept-Ranges: bytes`, ETag caching, and native browser seeking.
  */
-export async function getCachedFlac16(
+export async function getCachedBitExactFlac(
   trackId: number,
   srcPath: string,
   srcStats: { size: number; mtimeMs: number },
-  sampleRate?: number | null,
-  opts?: Flac16CacheOptions
+  opts?: FlacCacheOptions
 ): Promise<string | null> {
   const maxBytes = opts?.maxBytes ?? MAX_CACHE_BYTES;
   if (maxBytes <= 0 || !hasFfmpeg()) return null;
 
   const cacheDir = opts?.cacheDir ?? STREAM_CACHE_DIR;
-  const name = `${trackId}-flac16-${srcStats.size.toString(36)}-${Math.floor(srcStats.mtimeMs).toString(36)}.flac`;
+  const name = `${trackId}-flac-${srcStats.size.toString(36)}-${Math.floor(srcStats.mtimeMs).toString(36)}.flac`;
   const dest = join(cacheDir, name);
 
   try {
@@ -135,7 +133,7 @@ export async function getCachedFlac16(
   const pending = inflight.get(dest);
   if (pending) return pending;
 
-  const job = generateFlac16(trackId, srcPath, sampleRate, cacheDir, name, dest, maxBytes);
+  const job = generateBitExactFlac(trackId, srcPath, cacheDir, name, dest, maxBytes);
   inflight.set(dest, job);
   try {
     return await job;
@@ -144,10 +142,9 @@ export async function getCachedFlac16(
   }
 }
 
-async function generateFlac16(
+async function generateBitExactFlac(
   trackId: number,
   srcPath: string,
-  sampleRate: number | null | undefined,
   cacheDir: string,
   name: string,
   dest: string,
@@ -159,7 +156,6 @@ async function generateFlac16(
     return null;
   }
 
-  const targetRate = pickFlac16SampleRate(sampleRate);
   const tmp = join(cacheDir, `.tmp-${randomBytes(4).toString('hex')}-${name}`);
   const ok = await runFfmpeg([
     '-i', srcPath,
@@ -167,8 +163,6 @@ async function generateFlac16(
     '-vn',
     '-map_metadata', '-1',
     '-c:a', 'flac',
-    '-sample_fmt', 's16',
-    '-ar', String(targetRate),
     '-compression_level', '5',
     '-hide_banner',
     '-loglevel', 'error',
@@ -191,7 +185,7 @@ async function generateFlac16(
   // and enforce the total cache cap in the background.
   void (async () => {
     try {
-      const prefix = `${trackId}-flac16-`;
+      const prefix = `${trackId}-flac-`;
       for (const f of await readdir(cacheDir)) {
         if (f !== name && f.startsWith(prefix)) {
           unlink(join(cacheDir, f)).catch(() => {});

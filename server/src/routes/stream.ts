@@ -6,8 +6,8 @@ import { spawn } from 'node:child_process';
 import { db } from '../db.js';
 import { TRANSCODABLE_EXTENSIONS } from '../config.js';
 import { ffmpegPath, hasFfmpeg } from '../lib/ffmpeg.js';
-import { needsFlac16Transcode, parseByteRange } from '../lib/stream-utils.js';
-import { getCachedFlac16 } from '../lib/stream-cache.js';
+import { needsBitExactFlacTranscode, parseByteRange } from '../lib/stream-utils.js';
+import { getCachedBitExactFlac } from '../lib/stream-cache.js';
 
 const MIME: Record<string, string> = {
   '.flac': 'audio/flac',
@@ -127,19 +127,20 @@ export const streamRoutes: FastifyPluginAsync = async (app) => {
         }
       }
 
-      // CD-quality lossless (`flac16`): converts uncompressed PCM (WAV/AIFF),
-      // Hi-Res (>16-bit / >48kHz), bloated FLACs, and non-browser lossless
-      // formats (APE/DSD/WV) into a cached, Range-seekable 16-bit FLAC file.
-      // Already-efficient 16-bit <=48kHz FLACs pass straight through untouched.
+      // Bit-exact lossless FLAC (`quality=flac`): converts uncompressed PCM
+      // (WAV/AIFF) and non-FLAC integer-PCM lossless formats (ALAC/APE/WV,
+      // <=24-bit) — plus bloated FLACs with multi-MB embedded cover art — into
+      // a cached, Range-seekable FLAC preserving exact source bit depth and
+      // sample rate. Standard FLAC, DSD, and >24-bit sources pass straight through.
       let servePath = track.path;
       let serveStats = stats;
       let contentType = MIME[ext] ?? 'application/octet-stream';
-      let servedQuality: 'lossless' | 'flac16' = 'lossless';
+      let servedQuality: 'lossless' | 'flac' = 'lossless';
 
       if (
-        quality === 'flac16' &&
+        quality === 'flac' &&
         hasFfmpeg() &&
-        needsFlac16Transcode({
+        needsBitExactFlacTranscode({
           ext,
           bitDepth: track.bit_depth,
           sampleRate: track.sample_rate,
@@ -148,13 +149,13 @@ export const streamRoutes: FastifyPluginAsync = async (app) => {
           duration: track.duration
         })
       ) {
-        const cached = await getCachedFlac16(id, track.path, stats, track.sample_rate);
+        const cached = await getCachedBitExactFlac(id, track.path, stats);
         if (cached) {
           try {
             serveStats = await stat(cached);
             servePath = cached;
             contentType = 'audio/flac';
-            servedQuality = 'flac16';
+            servedQuality = 'flac';
           } catch {
             // Cached file vanished concurrently — fall back to original file.
           }
@@ -164,7 +165,7 @@ export const streamRoutes: FastifyPluginAsync = async (app) => {
       const total = serveStats.size;
 
       // ETag tied to (quality, served size, source mtime) — stays stable across
-      // LRU touches on cached flac16 files (so browser Range `If-Range` and
+      // LRU touches on cached flac files (so browser Range `If-Range` and
       // `If-None-Match` cache hits work), while still invalidating whenever
       // the underlying source file changes or a different tier is served.
       const etag = `"${servedQuality}-${serveStats.size.toString(36)}-${Math.floor(stats.mtimeMs).toString(36)}"`;

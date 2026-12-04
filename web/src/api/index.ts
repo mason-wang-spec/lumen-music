@@ -124,7 +124,7 @@ export const coverUrl = (albumId: number | null | undefined, has?: number | bool
 export const trackCoverUrl = (trackId: number, size?: CoverSize) =>
   `/api/cover/track/${trackId}${size ? `?size=${size}` : ''}`;
 
-export const streamUrl = (trackId: number, opts?: { quality?: 'flac16' | 'aac256' | 'aac128'; t?: number }) => {
+export const streamUrl = (trackId: number, opts?: { quality?: 'flac' | 'aac256' | 'aac128'; t?: number }) => {
   const params = new URLSearchParams();
   if (opts?.quality) params.set('quality', opts.quality);
   if (opts?.t) params.set('t', String(opts.t));

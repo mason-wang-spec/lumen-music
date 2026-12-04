@@ -1,9 +1,8 @@
 import { qualityLabel } from './format';
 
-export type Quality = 'auto' | 'lossless' | 'flac16' | 'aac256' | 'aac128';
+export type Quality = 'auto' | 'lossless' | 'aac256' | 'aac128';
 export type TranscodeQuality = 'aac256' | 'aac128';
-export type EffectiveQuality = 'lossless' | 'flac16' | TranscodeQuality;
-export type AdaptiveReason = 'network' | 'stall' | null;
+export type EffectiveQuality = 'lossless' | 'flac' | TranscodeQuality;
 
 export interface QualityTrackHint {
   lossless?: number | boolean;
@@ -24,24 +23,22 @@ export interface NetworkSnapshot {
   isMobile: boolean;
 }
 
-export const QUALITY_LADDER: readonly EffectiveQuality[] = [
-  'lossless',
-  'flac16',
-  'aac256',
-  'aac128'
-];
-
 export const PREFETCH_BYTES_CONSTRAINED = 512 * 1024;
 export const PREFETCH_BYTES_FAST = 1024 * 1024;
-const FLAC16_PASSTHROUGH_BPS = 1_200_000;
+
+const BIT_EXACT_NON_FLAC_CODECS = new Set([
+  'WAV', 'PCM', 'AIFF', 'ALAC', 'APE', 'MONKEY', "MONKEY'S AUDIO", 'WAVPACK', 'WV'
+]);
+const FLAC_BLOAT_MIN_BYTES = 512 * 1024;
+const FLAC_BLOAT_RATIO = 0.15;
 
 /**
- * Lossless and cached `flac16` streams are backed by real files with
+ * Lossless and cached bit-exact `flac` streams are backed by real files with
  * `Accept-Ranges: bytes` and native browser seeking. ADTS AAC streams
  * (`aac256`/`aac128`) are live-piped and seek via `?t=` reloads.
  */
 export function isSeekableQuality(q: EffectiveQuality): boolean {
-  return q === 'lossless' || q === 'flac16';
+  return q === 'lossless' || q === 'flac';
 }
 
 export function readNetworkSnapshot(isMobile: boolean): NetworkSnapshot {
@@ -55,106 +52,81 @@ export function readNetworkSnapshot(isMobile: boolean): NetworkSnapshot {
   };
 }
 
-function isAlreadyStandardFlac(track?: QualityTrackHint | null): boolean {
-  if (!track) return false;
-  if ((track.codec ?? '').toUpperCase() !== 'FLAC') return false;
-  if (!track.bit_depth || track.bit_depth > 16) return false;
-  if (!track.sample_rate || track.sample_rate > 48000) return false;
-  const avgBps =
-    track.file_size && track.duration && track.duration > 1
-      ? (track.file_size * 8) / track.duration
-      : track.bitrate ?? null;
-  if (avgBps !== null && avgBps > FLAC16_PASSTHROUGH_BPS) return false;
-  return true;
+/**
+ * True when the server can convert `track` to a smaller cached FLAC with
+ * 100% bit-exact output matching the source's exact bit depth and sample rate.
+ *
+ * Excludes DSD (1-bit PDM → PCM is not bit-exact) and >24-bit PCM (standard
+ * FLAC caps at 24-bit). Standard FLACs pass through unless carrying >512 KiB
+ * and >15% non-audio overhead (e.g. multi-MB embedded cover art).
+ */
+export function canBitExactFlac(track?: QualityTrackHint | null): boolean {
+  if (!track || !track.transcodable) return false;
+  if (track.bit_depth && track.bit_depth > 24) return false;
+
+  const codec = (track.codec ?? '').toUpperCase();
+  if (codec === 'DSD' || codec === 'DSF' || codec === 'DFF') return false;
+  if (BIT_EXACT_NON_FLAC_CODECS.has(codec)) return true;
+
+  if (codec === 'FLAC') {
+    if (track.file_size && track.bitrate && track.duration && track.duration > 1) {
+      const expectedAudioBytes = (track.bitrate * track.duration) / 8;
+      const overhead = track.file_size - expectedAudioBytes;
+      if (overhead > FLAC_BLOAT_MIN_BYTES && overhead / track.file_size > FLAC_BLOAT_RATIO) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  return false;
 }
 
-function pickFlac16RateLabel(sampleRate?: number | null): string {
-  if (!sampleRate || !Number.isFinite(sampleRate) || sampleRate <= 0) return '44.1';
-  const target = sampleRate <= 48000 ? Math.round(sampleRate) : sampleRate % 48000 === 0 ? 48000 : 44100;
-  return (target / 1000).toFixed(target % 1000 === 0 ? 0 : 1);
-}
-
-export function resolveAutoQuality(
-  net: NetworkSnapshot,
-  adaptiveCeiling?: EffectiveQuality | null
-): { quality: EffectiveQuality; reason: AdaptiveReason } {
-  let quality: EffectiveQuality = 'lossless';
-  let reason: AdaptiveReason = null;
-
-  if (net.saveData === true) {
-    quality = 'aac256';
-    reason = 'network';
-  } else if (
+function isConstrainedNetwork(net: NetworkSnapshot): boolean {
+  return (
+    net.saveData === true ||
+    net.type === 'cellular' ||
     net.effectiveType === 'slow-2g' ||
     net.effectiveType === '2g' ||
-    (net.downlink !== undefined && net.downlink > 0 && net.downlink < 0.6)
-  ) {
-    quality = 'aac128';
-    reason = 'network';
-  } else if (
     net.effectiveType === '3g' ||
-    (net.downlink !== undefined && net.downlink > 0 && net.downlink < 1.8)
-  ) {
-    quality = 'aac256';
-    reason = 'network';
-  } else if (
-    net.type === 'cellular' ||
-    (net.downlink !== undefined && net.downlink > 0 && net.downlink < 5) ||
+    (net.downlink !== undefined && net.downlink > 0 && net.downlink < 10) ||
     (net.isMobile && net.type !== 'wifi' && net.type !== 'ethernet')
-  ) {
-    // Stay lossless on normal 4G / mobile by capping Hi-Res & uncompressed WAV
-    // to 16-bit CD FLAC (~700-900 kbps). Standard 16/44.1 FLAC passes through untouched.
-    quality = 'flac16';
-    reason = 'network';
-  }
+  );
+}
 
-  if (adaptiveCeiling) {
-    const netRank = QUALITY_LADDER.indexOf(quality);
-    const ceilRank = QUALITY_LADDER.indexOf(adaptiveCeiling);
-    if (ceilRank > netRank) {
-      return { quality: adaptiveCeiling, reason: 'stall' };
-    }
+/**
+ * Resolve `'auto'` mode. Always stays bit-exact lossless — never reduces bit
+ * depth, never reduces sample rate, and never falls back to lossy AAC on any
+ * network. On cellular / mobile / constrained links, uses cached bit-exact FLAC
+ * for uncompressed or non-FLAC PCM lossless sources (and bloated FLACs) while
+ * passing standard FLAC, DSD, and >24-bit sources straight through.
+ */
+export function resolveAutoQuality(
+  net: NetworkSnapshot,
+  track?: QualityTrackHint | null
+): EffectiveQuality {
+  if (isConstrainedNetwork(net) && canBitExactFlac(track)) {
+    return 'flac';
   }
-
-  return { quality, reason };
+  return 'lossless';
 }
 
 export function resolveEffectiveQuality(
-  pref: Quality,
+  pref: Quality | string,
   opts: {
     track?: QualityTrackHint | null;
     serverTranscoding: boolean;
     net: NetworkSnapshot;
-    adaptiveCeiling?: EffectiveQuality | null;
   }
-): { quality: EffectiveQuality; reason: AdaptiveReason } {
+): EffectiveQuality {
   if ((opts.track && !opts.track.transcodable) || !opts.serverTranscoding) {
-    return { quality: 'lossless', reason: null };
+    return 'lossless';
   }
-  if (pref === 'lossless' || pref === 'flac16' || pref === 'aac256' || pref === 'aac128') {
-    return { quality: pref, reason: null };
+  if (pref === 'lossless' || pref === 'aac256' || pref === 'aac128') {
+    return pref;
   }
-  return resolveAutoQuality(opts.net, opts.adaptiveCeiling);
-}
-
-/**
- * Step down one rung on the quality ladder when playback stalls repeatedly.
- * If the track is already an efficient 16-bit <=48kHz FLAC, skip `flac16`
- * (which would be a passthrough no-op) and move directly to `aac256`.
- */
-export function stepDownQuality(
-  current: EffectiveQuality,
-  opts: { track?: QualityTrackHint | null; serverTranscoding: boolean }
-): EffectiveQuality | null {
-  if (!opts.serverTranscoding) return null;
-  if (opts.track && !opts.track.transcodable) return null;
-
-  if (current === 'lossless') {
-    return isAlreadyStandardFlac(opts.track) ? 'aac256' : 'flac16';
-  }
-  if (current === 'flac16') return 'aac256';
-  if (current === 'aac256') return 'aac128';
-  return null;
+  // 'auto' (or any legacy unrecognized persisted value) stays bit-exact lossless.
+  return resolveAutoQuality(opts.net, opts.track);
 }
 
 export function shouldPrefetchNext(
@@ -179,28 +151,26 @@ export function shouldPrefetchNext(
     return { allow: false, rangeBytes: 0 };
   }
 
-  const constrained =
-    net.type === 'cellular' ||
-    (net.downlink !== undefined && net.downlink > 0 && net.downlink < 10) ||
-    (net.isMobile && net.type !== 'wifi' && net.type !== 'ethernet');
-
   return {
     allow: true,
-    rangeBytes: constrained ? PREFETCH_BYTES_CONSTRAINED : PREFETCH_BYTES_FAST
+    rangeBytes: isConstrainedNetwork(net) ? PREFETCH_BYTES_CONSTRAINED : PREFETCH_BYTES_FAST
   };
 }
 
 export function activeQualityLabel(
   track: QualityTrackHint,
-  activeQuality: EffectiveQuality,
-  adaptiveReason: AdaptiveReason = null
+  activeQuality: EffectiveQuality
 ): string {
-  const autoTag = adaptiveReason === 'stall' ? ' · 自适应' : '';
-  if (activeQuality === 'aac256') return `AAC 256k${autoTag}`;
-  if (activeQuality === 'aac128') return `AAC 128k${autoTag}`;
-  if (activeQuality === 'flac16') {
-    if (isAlreadyStandardFlac(track)) return qualityLabel(track);
-    return `FLAC 16/${pickFlac16RateLabel(track.sample_rate)}${autoTag}`;
+  if (activeQuality === 'aac256') return 'AAC 256k';
+  if (activeQuality === 'aac128') return 'AAC 128k';
+  if (activeQuality === 'flac') {
+    const codec = (track.codec ?? '').toUpperCase();
+    if (codec === 'FLAC') return qualityLabel(track);
+    if (track.bit_depth && track.sample_rate) {
+      const khz = (track.sample_rate / 1000).toFixed(track.sample_rate % 1000 === 0 ? 0 : 1);
+      return `FLAC ${track.bit_depth}/${khz}`;
+    }
+    return 'FLAC';
   }
   return qualityLabel(track);
 }

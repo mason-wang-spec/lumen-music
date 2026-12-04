@@ -3,17 +3,16 @@ import { persist } from 'zustand/middleware';
 import type { Track } from '../api/types';
 import { api, streamUrl } from '../api';
 import {
+  canBitExactFlac,
   isSeekableQuality,
   readNetworkSnapshot,
   resolveEffectiveQuality,
   shouldPrefetchNext,
-  stepDownQuality,
-  type AdaptiveReason,
   type EffectiveQuality,
   type Quality
 } from '../lib/quality';
 
-export type { Quality, EffectiveQuality, AdaptiveReason };
+export type { Quality, EffectiveQuality };
 
 type Repeat = 'off' | 'one' | 'all';
 
@@ -30,7 +29,6 @@ interface PlayerState {
   shuffle: boolean;
   quality: Quality;
   activeQuality: EffectiveQuality;
-  adaptiveReason: AdaptiveReason;
   shuffleOrder: number[]; // queue indices in shuffled order
   shuffleCursor: number;
 
@@ -55,7 +53,7 @@ interface PlayerState {
   _setDuration: (d: number) => void;
   _setIsPlaying: (p: boolean) => void;
   _setBuffering: (b: boolean) => void;
-  _setActiveQuality: (q: EffectiveQuality, reason: AdaptiveReason) => void;
+  _setActiveQuality: (q: EffectiveQuality) => void;
 }
 
 export const audio = new Audio();
@@ -167,66 +165,25 @@ export function ensureConfig(): Promise<void> {
   return configPromise;
 }
 
-// --- Adaptive stall detection (for 'auto' mode) ---
-// If playback stalls repeatedly mid-track on weak 4G (including iOS Safari
-// where navigator.connection is unavailable), step down one quality rung and
-// hold that ceiling for a short window so consecutive tracks don't each stall.
-const STALL_WINDOW_MS = 25_000;
-const STALL_THRESHOLD = 2;
-const ADAPTIVE_CEILING_TTL_MS = 5 * 60_000;
-
-let hasPlayedCurrentSource = false;
-let stallTimestamps: number[] = [];
-let adaptiveCeiling: EffectiveQuality | null = null;
-let adaptiveCeilingExpiresAt = 0;
-
-function resetStallTracker() {
-  hasPlayedCurrentSource = false;
-  stallTimestamps = [];
-}
-
-function currentAdaptiveCeiling(): EffectiveQuality | null {
-  if (!adaptiveCeiling) return null;
-  if (Date.now() > adaptiveCeilingExpiresAt) {
-    adaptiveCeiling = null;
-    adaptiveCeilingExpiresAt = 0;
-    return null;
-  }
-  return adaptiveCeiling;
-}
-
-function clearAdaptiveCeiling() {
-  adaptiveCeiling = null;
-  adaptiveCeilingExpiresAt = 0;
-}
-
-if (typeof navigator !== 'undefined') {
-  const conn = (navigator as any).connection;
-  if (conn && typeof conn.addEventListener === 'function') {
-    conn.addEventListener('change', () => {
-      // Network environment changed (e.g. cellular → Wi-Fi) — let future tracks
-      // probe full quality again immediately.
-      clearAdaptiveCeiling();
-    });
-  }
-}
-
 // Tracks the most-recent track id we tried to play so stale `play()` promises
 // from rapid track-switching can be ignored when they finally resolve/reject.
 let loadGeneration = 0;
 
 // ADTS AAC streams (?quality=aac256|aac128) are not seekable — seeking
 // re-requests the stream with ?t=<seconds> and the element reports time
-// relative to that offset. `lossless` and cached `flac16` streams are real
-// Range-seekable files with baseOffset === 0.
+// relative to that offset. `lossless` and cached bit-exact `flac` streams are
+// real Range-seekable files with baseOffset === 0.
 let baseOffset = 0;
 let activeQuality: EffectiveQuality = 'lossless';
+
+// Tracks whether we already tried a non-destructive in-place Range nudge for
+// the current stall before falling back to a full element reload at position.
+let nudgedCurrentStall = false;
 
 function setSource(
   trackId: number,
   quality: EffectiveQuality,
-  offset: number,
-  reason: AdaptiveReason
+  offset: number
 ) {
   // Tear down the previous load FIRST. Without this, rapid track switches
   // can leave the prior fetch + media decoder in mid-teardown when we kick
@@ -240,31 +197,30 @@ function setSource(
   try { audio.load(); } catch { /* */ }
   activeQuality = quality;
   baseOffset = isSeekableQuality(quality) ? 0 : offset;
-  hasPlayedCurrentSource = false;
-  usePlayer.getState()._setActiveQuality(quality, reason);
+  nudgedCurrentStall = false;
+  usePlayer.getState()._setActiveQuality(quality);
 
   if (quality === 'lossless') {
     audio.src = streamUrl(trackId);
-  } else if (quality === 'flac16') {
-    audio.src = streamUrl(trackId, { quality: 'flac16' });
+  } else if (quality === 'flac') {
+    audio.src = streamUrl(trackId, { quality: 'flac' });
   } else {
     audio.src = streamUrl(trackId, { quality, t: offset });
   }
 }
 
-function resolveQualityForTrack(track?: Track | null) {
+function resolveQualityForTrack(track?: Track | null): EffectiveQuality {
   const pref = usePlayer.getState().quality;
   return resolveEffectiveQuality(pref, {
     track,
     serverTranscoding: serverTranscoding === true,
-    net: readNetworkSnapshot(isMobile),
-    adaptiveCeiling: pref === 'auto' ? currentAdaptiveCeiling() : null
+    net: readNetworkSnapshot(isMobile)
   });
 }
 
 function startTrackSource(track: Track, gen: number) {
-  const { quality, reason } = resolveQualityForTrack(track);
-  setSource(track.id, quality, 0, reason);
+  const quality = resolveQualityForTrack(track);
+  setSource(track.id, quality, 0);
   // Don't keep retrying on stale errors — only the latest load wins.
   audio.play().catch((err) => {
     if (gen !== loadGeneration) return; // a newer track is already underway
@@ -279,12 +235,11 @@ function loadAndPlay(track: Track) {
   ensureAudioGraph();
   const gen = ++loadGeneration;
   resetRecovery();
-  resetStallTracker();
   prefetchedThisTrack = false;
 
   // If server transcoding capability hasn't resolved yet and the user's mode
-  // can transcode, wait for /api/config before picking the first track's URL
-  // so track #1 doesn't accidentally pull a raw 100 MB file on 4G.
+  // can use bit-exact FLAC or explicit AAC, wait for /api/config before picking
+  // track #1's URL so it doesn't accidentally bypass server compression.
   if (serverTranscoding === null && usePlayer.getState().quality !== 'lossless') {
     usePlayer.getState()._setBuffering(true);
     void ensureConfig().then(() => {
@@ -299,19 +254,17 @@ function loadAndPlay(track: Track) {
 }
 
 // Reload the current track at `pos` seconds in a new quality (used for
-// transcode-mode seeking, immediate quality switching, and adaptive step-down).
+// transcode-mode seeking, immediate quality switching, and lossless FLAC switch).
 function reloadAtPosition(
   track: Track,
   quality: EffectiveQuality,
   pos: number,
-  resume: boolean,
-  reason: AdaptiveReason
+  resume: boolean
 ) {
   const gen = ++loadGeneration;
   resetRecovery();
-  resetStallTracker();
   if (isSeekableQuality(quality)) {
-    setSource(track.id, quality, 0, reason);
+    setSource(track.id, quality, 0);
     if (pos > 0 && Number.isFinite(pos)) {
       usePlayer.setState({ currentTime: pos });
       const restore = () => {
@@ -322,7 +275,7 @@ function reloadAtPosition(
       audio.addEventListener('loadedmetadata', restore);
     }
   } else {
-    setSource(track.id, quality, pos, reason);
+    setSource(track.id, quality, pos);
     // No timeupdate until data arrives — reflect the target position right away.
     usePlayer.setState({ currentTime: pos });
   }
@@ -334,26 +287,11 @@ function reloadAtPosition(
   });
 }
 
-function tryAdaptiveStepDown(): boolean {
-  if (usePlayer.getState().quality !== 'auto') return false;
-  if (serverTranscoding !== true) return false;
-  const track = currentTrack();
-  if (!track) return false;
-  const nextQ = stepDownQuality(activeQuality, { track, serverTranscoding: true });
-  if (!nextQ) return false;
-
-  adaptiveCeiling = nextQ;
-  adaptiveCeilingExpiresAt = Date.now() + ADAPTIVE_CEILING_TTL_MS;
-  const pos = baseOffset + audio.currentTime;
-  const resume = usePlayer.getState().isPlaying || !audio.paused;
-  reloadAtPosition(track, nextQ, pos, resume, 'stall');
-  return true;
-}
-
 // --- Network resilience ---
 // Cellular connections drop mid-song all the time (tunnels, parking garages).
-// Instead of stopping silently, retry with backoff from the position we lost,
-// and keep an ear out for connectivity returning after the budget runs out.
+// Instead of stopping silently or restarting from byte 0, first try an in-place
+// Range nudge at the current timestamp, and if needed retry with backoff from
+// the saved position (never downgrading bit depth or sample rate).
 const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
 let retryAttempt = 0;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -368,6 +306,7 @@ function cancelRecovery() {
 
 function resetRecovery() {
   retryAttempt = 0;
+  nudgedCurrentStall = false;
   cancelRecovery();
 }
 
@@ -411,13 +350,13 @@ function scheduleRetry(track: Track) {
 function retryLoad(track: Track, gen: number) {
   const pos = recoveryPosition;
   const q = activeQuality;
-  const reason = usePlayer.getState().adaptiveReason;
   if (!isSeekableQuality(q)) {
-    setSource(track.id, q, pos, reason);
+    setSource(track.id, q, pos);
   } else {
-    setSource(track.id, q, 0, reason);
-    // Same URL restarts from byte 0 — jump back once metadata is in
-    // (setting currentTime before that throws).
+    setSource(track.id, q, 0);
+    // With preload='metadata' and 2 MiB bounded Range chunks, seeking on
+    // loadedmetadata immediately jumps to a Range request at `pos` instead of
+    // re-downloading the track from byte 0.
     const restore = () => {
       audio.removeEventListener('loadedmetadata', restore);
       if (gen !== loadGeneration) return;
@@ -441,15 +380,14 @@ function retryLoad(track: Track, gen: number) {
 function resetPlaybackState() {
   loadGeneration++;
   resetRecovery();
-  resetStallTracker();
   baseOffset = 0;
   activeQuality = 'lossless';
-  usePlayer.getState()._setActiveQuality('lossless', null);
+  usePlayer.getState()._setActiveQuality('lossless');
 }
 
 // --- Next-track prefetch ---
-// Near the end of a track, warm the HTTP cache (and server flac16 cache) with
-// the first chunk of the next track when bandwidth permits.
+// Near the end of a track, warm the HTTP cache (and server bit-exact flac cache)
+// with the first chunk of the next track when bandwidth and buffer runway permit.
 let prefetchedThisTrack = false;
 
 function peekNextTrack(): Track | null {
@@ -489,12 +427,11 @@ export const usePlayer = create<PlayerState>()(
       muted: false,
       repeat: 'off',
       shuffle: false,
-      // Smart lossless by default: original lossless on Wi-Fi/desktop,
-      // CD-quality 16-bit FLAC on 4G/mobile, with visible adaptive step-down
-      // on weak networks or repeated stalls. Users can lock 'lossless' anytime.
+      // Smart bit-exact lossless by default: never downgrades bit depth or
+      // sample rate; uses cached bit-exact FLAC on cellular/mobile for
+      // uncompressed/non-FLAC PCM lossless sources.
       quality: 'auto',
       activeQuality: 'lossless',
-      adaptiveReason: null,
       shuffleOrder: [],
       shuffleCursor: 0,
 
@@ -547,7 +484,7 @@ export const usePlayer = create<PlayerState>()(
             audio.currentTime = 0;
             audio.play().catch(() => {});
           } else {
-            reloadAtPosition(queue[index], q, 0, true, get().adaptiveReason);
+            reloadAtPosition(queue[index], q, 0, true);
           }
           return;
         }
@@ -612,7 +549,7 @@ export const usePlayer = create<PlayerState>()(
           const target = Number.isFinite(dur) && dur > 1
             ? Math.min(Math.max(0, t), dur - 0.5)
             : Math.max(0, t);
-          reloadAtPosition(track, q, target, get().isPlaying, get().adaptiveReason);
+          reloadAtPosition(track, q, target, get().isPlaying);
           return;
         }
         audio.currentTime = t;
@@ -648,7 +585,6 @@ export const usePlayer = create<PlayerState>()(
       },
 
       setQuality(q) {
-        clearAdaptiveCeiling();
         set({ quality: q });
         const track = currentTrack();
         if (!track) return;
@@ -656,12 +592,10 @@ export const usePlayer = create<PlayerState>()(
         const applySwitch = () => {
           if (currentTrack()?.id !== track.id) return;
           const resolved = resolveQualityForTrack(track);
-          if (resolved.quality !== activeQuality) {
+          if (resolved !== activeQuality) {
             const pos = baseOffset + audio.currentTime;
             const resume = get().isPlaying || !audio.paused;
-            reloadAtPosition(track, resolved.quality, pos, resume, resolved.reason);
-          } else if (resolved.reason !== get().adaptiveReason) {
-            set({ adaptiveReason: resolved.reason });
+            reloadAtPosition(track, resolved, pos, resume);
           }
         };
 
@@ -721,7 +655,7 @@ export const usePlayer = create<PlayerState>()(
       _setDuration(d) { set({ duration: d }); },
       _setIsPlaying(p) { set({ isPlaying: p }); },
       _setBuffering(b) { set({ isBuffering: b }); },
-      _setActiveQuality(q, reason) { set({ activeQuality: q, adaptiveReason: reason }); }
+      _setActiveQuality(q) { set({ activeQuality: q }); }
     }),
     {
       name: 'lumen-player',
@@ -768,18 +702,9 @@ audio.addEventListener('pause', () => {
 });
 audio.addEventListener('waiting', () => {
   usePlayer.getState()._setBuffering(true);
-  if (!hasPlayedCurrentSource || audio.paused) return;
-  if (usePlayer.getState().quality !== 'auto') return;
-  const now = performance.now();
-  stallTimestamps = stallTimestamps.filter(t => now - t <= STALL_WINDOW_MS);
-  stallTimestamps.push(now);
-  if (stallTimestamps.length >= STALL_THRESHOLD) {
-    tryAdaptiveStepDown();
-  }
 });
 audio.addEventListener('playing', () => {
   // Playback actually resumed — the incident (if any) is over.
-  hasPlayedCurrentSource = true;
   resetRecovery();
   usePlayer.getState()._setBuffering(false);
 });
@@ -800,10 +725,18 @@ audio.addEventListener('error', () => {
 });
 
 // Starvation watchdog: Chrome fires 'stalled' spuriously, so never trust it
-// alone. While the store says we're playing, poll for the combination of
-// "element wants to play, has no runway, and showed no progress/timeupdate
-// for 12s" — that's a real silent stall. In 'auto' mode step down quality
-// first instead of tearing down and re-pulling the same overloaded stream.
+// alone. While the store says we're playing, poll for "element wants to play,
+// has no runway, and showed no progress/timeupdate for 12s".
+//
+// Recovery never downgrades bit depth or sample rate and avoids restarting from
+// byte 0:
+// 1. In 'auto' mode on a raw uncompressed/bloated source (e.g. WAV), switch to
+//    cached bit-exact FLAC at the exact current timestamp.
+// 2. On seekable streams with metadata already loaded, nudge `currentTime` in
+//    place to trigger a fresh Range fetch at the current offset without tearing
+//    down `<audio>`.
+// 3. Only if still starved after the nudge, run backoff recovery at the saved
+//    timestamp (resuming via Range seek on `loadedmetadata`).
 const WATCHDOG_POLL_MS = 5000;
 const STARVED_AFTER_MS = 12000;
 let watchdogTimer: ReturnType<typeof setInterval> | null = null;
@@ -815,7 +748,37 @@ function startWatchdog() {
     if (audio.paused) return;
     if (audio.readyState >= audio.HAVE_FUTURE_DATA) return;
     if (performance.now() - lastMediaActivity < STARVED_AFTER_MS) return;
-    if (tryAdaptiveStepDown()) return;
+
+    const track = currentTrack();
+    if (
+      track &&
+      usePlayer.getState().quality === 'auto' &&
+      activeQuality === 'lossless' &&
+      serverTranscoding === true &&
+      canBitExactFlac(track)
+    ) {
+      const pos = baseOffset + audio.currentTime;
+      reloadAtPosition(track, 'flac', pos, true);
+      return;
+    }
+
+    if (
+      !nudgedCurrentStall &&
+      isSeekableQuality(activeQuality) &&
+      audio.readyState >= audio.HAVE_METADATA &&
+      audio.currentTime > 0
+    ) {
+      nudgedCurrentStall = true;
+      lastMediaActivity = performance.now();
+      try {
+        // Re-seeking to the current offset prompts a fresh Range request at
+        // the current byte position without discarding the media element.
+        audio.currentTime = audio.currentTime;
+        audio.play().catch(() => {});
+        return;
+      } catch { /* fall through to beginRecovery */ }
+    }
+
     beginRecovery();
   }, WATCHDOG_POLL_MS);
 }
@@ -891,7 +854,7 @@ audio.addEventListener('timeupdate', () => {
   const next = peekNextTrack();
   if (!next || next.id === cur?.id) return;
 
-  const nextQ = resolveQualityForTrack(next).quality;
+  const nextQ = resolveQualityForTrack(next);
   const decision = shouldPrefetchNext(readNetworkSnapshot(isMobile), {
     isBuffering: usePlayer.getState().isBuffering,
     bufferedAheadSec: bufferedAheadSeconds(),
@@ -901,8 +864,8 @@ audio.addEventListener('timeupdate', () => {
   if (!decision.allow) return;
 
   prefetchedThisTrack = true;
-  const url = nextQ === 'flac16'
-    ? streamUrl(next.id, { quality: 'flac16' })
+  const url = nextQ === 'flac'
+    ? streamUrl(next.id, { quality: 'flac' })
     : streamUrl(next.id);
   fetch(url, {
     headers: { Range: `bytes=0-${decision.rangeBytes - 1}` },
@@ -916,5 +879,5 @@ export function currentTrack(): Track | null {
 }
 
 export function effectiveQuality(track?: Track | null): EffectiveQuality {
-  return resolveQualityForTrack(track).quality;
+  return resolveQualityForTrack(track);
 }

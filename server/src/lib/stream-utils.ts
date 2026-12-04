@@ -1,5 +1,3 @@
-import { TRANSCODABLE_EXTENSIONS } from '../config.js';
-
 const MIN_CHUNK_BYTES = 256 * 1024;
 const MAX_CHUNK_BYTES = 16 * 1024 * 1024;
 const DEFAULT_OPEN_RANGE_BYTES = 2 * 1024 * 1024; // 2 MiB (~18s of CD FLAC, ~5.5s of 24/96)
@@ -12,9 +10,18 @@ export function resolveOpenRangeBytes(envValue = process.env.LUMEN_STREAM_CHUNK_
 
 export const MAX_OPEN_RANGE_BYTES = resolveOpenRangeBytes();
 
-// Average bitrate above which even a 16-bit <=48kHz .flac benefits from
-// stripping embedded artwork / re-compressing for cellular delivery.
-export const FLAC16_MAX_PASSTHROUGH_BPS = 1_200_000;
+// PCM lossless formats that convert bit-exactly to FLAC at the exact same
+// bit depth and sample rate (up to 24-bit, which is standard FLAC's ceiling).
+// DSD (.dsf/.dff) is explicitly excluded because converting 1-bit PDM to PCM
+// changes bit depth and sample rate and is NOT bit-exact.
+export const BIT_EXACT_FLAC_SOURCE_EXTENSIONS = new Set([
+  '.wav', '.aif', '.aiff', '.alac', '.ape', '.wv'
+]);
+
+// Minimum non-audio overhead (e.g. multi-MB embedded PNG cover art) before
+// stripping artwork from an existing .flac is worthwhile.
+const FLAC_BLOAT_MIN_BYTES = 512 * 1024;
+const FLAC_BLOAT_RATIO = 0.15;
 
 export type ByteRangeResult =
   | { kind: 'range'; start: number; end: number }
@@ -70,42 +77,35 @@ export interface TrackAudioMeta {
 }
 
 /**
- * Decide whether a `quality=flac16` request needs ffmpeg conversion or can
- * serve the original file directly with zero CPU overhead.
+ * Decide whether a `quality=flac` request should convert to a cached,
+ * bit-exact FLAC preserving the exact source bit depth and sample rate.
+ *
+ * Never reduces bit depth or sample rate:
+ * - DSD (.dsf/.dff) returns false (PDM→PCM is not bit-exact).
+ * - >24-bit PCM (e.g. 32-bit float/int WAV) returns false (standard FLAC is max 24-bit).
+ * - Standard .flac files pass straight through unless they carry substantial
+ *   non-audio overhead (e.g. multi-MB embedded cover art).
  */
-export function needsFlac16Transcode(meta: TrackAudioMeta): boolean {
+export function needsBitExactFlacTranscode(meta: TrackAudioMeta): boolean {
   const ext = meta.ext.toLowerCase();
-  if (!TRANSCODABLE_EXTENSIONS.has(ext)) return false;
 
-  // Uncompressed PCM (WAV/AIFF) and non-FLAC lossless formats (ALAC/APE/WV/DSD)
-  // always shrink significantly or gain native browser playback as FLAC.
-  if (ext !== '.flac') return true;
+  // Standard FLAC supports integer PCM up to 24-bit; never truncate 32-bit.
+  if (meta.bitDepth && meta.bitDepth > 24) return false;
 
-  if (meta.bitDepth && meta.bitDepth > 16) return true;
-  if (meta.sampleRate && meta.sampleRate > 48000) return true;
-
-  // Estimate average total file bitrate (including embedded cover art) so a
-  // 16/44.1 FLAC carrying a 10 MB embedded PNG still gets stripped & compressed.
-  const avgFileBps =
-    meta.fileSize && meta.duration && meta.duration > 1
-      ? (meta.fileSize * 8) / meta.duration
-      : null;
-  const effectiveBps = avgFileBps ?? meta.bitrate ?? null;
-  if (effectiveBps !== null && effectiveBps > FLAC16_MAX_PASSTHROUGH_BPS) {
+  if (BIT_EXACT_FLAC_SOURCE_EXTENSIONS.has(ext)) {
     return true;
   }
 
-  return false;
-}
-
-/**
- * Pick the target sample rate for `flac16` output, preserving integer
- * decimation ratios (96/192/384 kHz → 48 kHz; 88.2/176.4/DSD → 44.1 kHz).
- */
-export function pickFlac16SampleRate(sampleRate?: number | null): number {
-  if (!sampleRate || !Number.isFinite(sampleRate) || sampleRate <= 0) {
-    return 44100;
+  if (ext === '.flac') {
+    if (meta.fileSize && meta.bitrate && meta.duration && meta.duration > 1) {
+      const expectedAudioBytes = (meta.bitrate * meta.duration) / 8;
+      const overhead = meta.fileSize - expectedAudioBytes;
+      if (overhead > FLAC_BLOAT_MIN_BYTES && overhead / meta.fileSize > FLAC_BLOAT_RATIO) {
+        return true;
+      }
+    }
+    return false;
   }
-  if (sampleRate <= 48000) return Math.round(sampleRate);
-  return sampleRate % 48000 === 0 ? 48000 : 44100;
+
+  return false;
 }
