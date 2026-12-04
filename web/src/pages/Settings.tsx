@@ -4,7 +4,8 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { api } from '../api';
 import { PlusIcon, RefreshIcon, TrashIcon } from '../components/icons';
 import { useAuth } from '../store/auth';
-import { usePlayer, type Quality } from '../store/player';
+import { usePlayer } from '../store/player';
+import { QUALITY_OPTIONS } from '../components/QualityBadge';
 import type { Role } from '../api/types';
 
 const SparkleIcon = () => (
@@ -181,26 +182,19 @@ export function SettingsPage() {
   );
 }
 
-const QUALITY_OPTIONS: Array<{ value: Quality; label: string; desc: string; needsFfmpeg?: boolean }> = [
-  { value: 'lossless', label: '原始无损（推荐）', desc: '始终播放原始文件，绝不转码' },
-  { value: 'auto', label: '自动', desc: '默认无损，仅系统开启省流时才转 AAC' },
-  { value: 'aac256', label: '高品质 AAC 256kbps', desc: '接近无损的听感，流量约 1/20', needsFfmpeg: true },
-  { value: 'aac128', label: '省流 AAC 128kbps', desc: '弱网 / 车载最省流量', needsFfmpeg: true }
-];
-
 function QualitySection() {
   const quality = usePlayer(s => s.quality);
   const setQuality = usePlayer(s => s.setQuality);
   const { data: config } = useQuery({ queryKey: ['config'], queryFn: api.getConfig });
-  // Optimistic while config loads so the AAC options don't flash disabled.
+  // Optimistic while config loads so the transcode options don't flash disabled.
   const transcoding = config?.transcoding !== false;
 
   return (
     <div className="rounded-2xl bg-white/[0.025] border border-white/5 p-4 md:p-6 mt-6">
       <div className="mb-4">
-        <div className="text-[15px] font-semibold">音质</div>
+        <div className="text-[15px] font-semibold">音质与带宽</div>
         <div className="text-[12px] mt-0.5" style={{ color: 'var(--color-fg-soft)' }}>
-          默认原始无损，绝不动你的源文件。只有在车上 / 弱网嫌卡时，再手动切到 AAC 省流。切换后从下一首生效。
+          智能无损始终保持源文件 Bit-exact 无损（绝不降采样或降位深）；在移动网络下自动将 WAV/AIFF 等无损压缩为同规格 FLAC 省流，并结合 2 MiB 分段 Range 缓冲减少 4G 卡顿。切换后立即生效。
         </div>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

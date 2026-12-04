@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "concurrently -n server,web -c blue,magenta \"pnpm --filter @lumen/server dev\" \"pnpm --filter @lumen/web dev\"",
     "build": "pnpm --filter @lumen/server build && pnpm --filter @lumen/web build",
+    "test": "pnpm --filter @lumen/server test && pnpm --filter @lumen/web test",
     "start": "pnpm --filter @lumen/server start",
     "scan": "pnpm --filter @lumen/server scan",
     "package": "node scripts/package.mjs",

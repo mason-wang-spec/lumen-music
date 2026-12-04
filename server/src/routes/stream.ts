@@ -6,6 +6,8 @@ import { spawn } from 'node:child_process';
 import { db } from '../db.js';
 import { TRANSCODABLE_EXTENSIONS } from '../config.js';
 import { ffmpegPath, hasFfmpeg } from '../lib/ffmpeg.js';
+import { needsBitExactFlacTranscode, parseByteRange } from '../lib/stream-utils.js';
+import { getCachedBitExactFlac } from '../lib/stream-cache.js';
 
 const MIME: Record<string, string> = {
   '.flac': 'audio/flac',
@@ -35,7 +37,15 @@ export const streamRoutes: FastifyPluginAsync = async (app) => {
     '/api/stream/:id',
     async (req, reply) => {
       const id = Number(req.params.id);
-      const track = db.prepare('SELECT path FROM tracks WHERE id = ?').get(id) as { path: string } | undefined;
+      const track = db.prepare(
+        'SELECT path, bitrate, sample_rate, bit_depth, duration FROM tracks WHERE id = ?'
+      ).get(id) as {
+        path: string;
+        bitrate: number | null;
+        sample_rate: number | null;
+        bit_depth: number | null;
+        duration: number | null;
+      } | undefined;
       if (!track) return reply.code(404).send({ error: 'Not found' });
 
       let stats;
@@ -44,9 +54,7 @@ export const streamRoutes: FastifyPluginAsync = async (app) => {
       } catch {
         return reply.code(404).send({ error: 'File missing on disk' });
       }
-      const total = stats.size;
       const ext = extname(track.path).toLowerCase();
-      const contentType = MIME[ext] ?? 'application/octet-stream';
 
       // On-the-fly AAC transcode for lossless sources — cuts cellular
       // bandwidth ~10x. Output length is unknowable up front, so no ranges
@@ -114,18 +122,58 @@ export const streamRoutes: FastifyPluginAsync = async (app) => {
           reply.header('Content-Type', 'audio/aac');
           reply.header('Accept-Ranges', 'none');
           reply.header('Cache-Control', 'no-store');
+          reply.header('X-Lumen-Quality', quality);
           return reply.send(proc.stdout);
         }
       }
 
-      // ETag tied to (size, mtime) — invalidates the browser cache when the
-      // underlying file is replaced (e.g. swapping in a higher-quality version
-      // at the same path).
-      const etag = `"${stats.size.toString(36)}-${Math.floor(stats.mtimeMs).toString(36)}"`;
+      // Bit-exact lossless FLAC (`quality=flac`): converts uncompressed PCM
+      // (WAV/AIFF) and non-FLAC integer-PCM lossless formats (ALAC/APE/WV,
+      // <=24-bit) — plus bloated FLACs with multi-MB embedded cover art — into
+      // a cached, Range-seekable FLAC preserving exact source bit depth and
+      // sample rate. Standard FLAC, DSD, and >24-bit sources pass straight through.
+      let servePath = track.path;
+      let serveStats = stats;
+      let contentType = MIME[ext] ?? 'application/octet-stream';
+      let servedQuality: 'lossless' | 'flac' = 'lossless';
+
+      if (
+        quality === 'flac' &&
+        hasFfmpeg() &&
+        needsBitExactFlacTranscode({
+          ext,
+          bitDepth: track.bit_depth,
+          sampleRate: track.sample_rate,
+          bitrate: track.bitrate,
+          fileSize: stats.size,
+          duration: track.duration
+        })
+      ) {
+        const cached = await getCachedBitExactFlac(id, track.path, stats);
+        if (cached) {
+          try {
+            serveStats = await stat(cached);
+            servePath = cached;
+            contentType = 'audio/flac';
+            servedQuality = 'flac';
+          } catch {
+            // Cached file vanished concurrently — fall back to original file.
+          }
+        }
+      }
+
+      const total = serveStats.size;
+
+      // ETag tied to (quality, served size, source mtime) — stays stable across
+      // LRU touches on cached flac files (so browser Range `If-Range` and
+      // `If-None-Match` cache hits work), while still invalidating whenever
+      // the underlying source file changes or a different tier is served.
+      const etag = `"${servedQuality}-${serveStats.size.toString(36)}-${Math.floor(stats.mtimeMs).toString(36)}"`;
       if (req.headers['if-none-match'] === etag && !req.headers.range) {
         return reply.code(304).send();
       }
       reply.header('ETag', etag);
+      reply.header('X-Lumen-Quality', servedQuality);
       // Just enough freshness for the next-track prefetch (fired <20s before
       // the transition) to be reused without a revalidation round trip. Kept
       // short because within max-age the browser never consults the ETag — a
@@ -148,31 +196,26 @@ export const streamRoutes: FastifyPluginAsync = async (app) => {
         return s;
       };
 
-      const range = req.headers.range;
-      if (range) {
-        const m = /bytes=(\d+)-(\d*)/.exec(range);
-        if (m) {
-          let start = Number(m[1]);
-          let end = m[2] ? Number(m[2]) : total - 1;
-          if (Number.isNaN(start) || Number.isNaN(end) || start >= total) {
-            reply.code(416);
-            reply.header('Content-Range', `bytes */${total}`);
-            return reply.send();
-          }
-          if (end >= total) end = total - 1;
-          const chunkSize = end - start + 1;
-          reply.code(206);
-          reply.header('Content-Range', `bytes ${start}-${end}/${total}`);
-          reply.header('Accept-Ranges', 'bytes');
-          reply.header('Content-Length', chunkSize);
-          reply.header('Content-Type', contentType);
-          return reply.send(attachAbortCleanup(createReadStream(track.path, { start, end })));
-        }
+      const parsedRange = parseByteRange(req.headers.range, total);
+      if (parsedRange.kind === 'unsatisfiable') {
+        reply.code(416);
+        reply.header('Content-Range', `bytes */${total}`);
+        return reply.send();
+      }
+      if (parsedRange.kind === 'range') {
+        const { start, end } = parsedRange;
+        const chunkSize = end - start + 1;
+        reply.code(206);
+        reply.header('Content-Range', `bytes ${start}-${end}/${total}`);
+        reply.header('Accept-Ranges', 'bytes');
+        reply.header('Content-Length', chunkSize);
+        reply.header('Content-Type', contentType);
+        return reply.send(attachAbortCleanup(createReadStream(servePath, { start, end })));
       }
       reply.header('Content-Length', total);
       reply.header('Accept-Ranges', 'bytes');
       reply.header('Content-Type', contentType);
-      return reply.send(attachAbortCleanup(createReadStream(track.path)));
+      return reply.send(attachAbortCleanup(createReadStream(servePath)));
     }
   );
 };

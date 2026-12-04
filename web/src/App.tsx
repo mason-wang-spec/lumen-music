@@ -16,7 +16,7 @@ import { FavoritesPage } from './pages/Favorites';
 import { PlaylistsPage, PlaylistDetailPage } from './pages/Playlists';
 import { useAuth } from './store/auth';
 import { api, setUnauthorizedHandler } from './api';
-import { audio, usePlayer } from './store/player';
+import { audio, ensureConfig, usePlayer } from './store/player';
 import { useUI } from './store/ui';
 
 // Settings (admin-heavy) and Login rarely sit on the hot path — split them
@@ -90,6 +90,9 @@ export function App() {
   // while focus is on a slider (so progress / volume range still work).
   useEffect(() => {
     if (phase !== 'authenticated') return;
+    // Warm transcoding capability before the user plays track #1 (covers both
+    // existing cookie sessions and fresh logins).
+    void ensureConfig();
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       if (t) {
