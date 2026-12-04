@@ -99,6 +99,19 @@ export const api = {
     jpost<{ mergedAlbums: number; movedTracks: number; groups: number; report: Array<{ kept: { id: number; name: string; album_artist: string }; merged: number[] }> }>('/api/enrich/cleanup-duplicates', {}),
 
   getConfig: () => jget<{ transcoding: boolean }>('/api/config'),
+  streamVariant: (id: number, opts?: { quality?: 'flac' | 'aac256' | 'aac128'; sid?: string }) => {
+    const params = new URLSearchParams();
+    if (opts?.quality) params.set('quality', opts.quality);
+    if (opts?.sid) params.set('sid', opts.sid);
+    const qs = params.toString();
+    return jget<{ quality: 'lossless' | 'flac' | 'aac256' | 'aac128'; eligible: boolean; cached: boolean }>(
+      `/api/stream/${id}/variant${qs ? `?${qs}` : ''}`
+    );
+  },
+  warmStream: (id: number) =>
+    jpost<{ ok: true; eligible: boolean; status: 'passthrough' | 'cached' | 'warming'; quality: 'lossless' | 'flac' }>(
+      `/api/stream/${id}/warm`
+    ),
 
   authStatus: () => jget<AuthStatus>('/api/auth/status'),
   authSetup: (pin: string, username = 'admin') => jpost<{ ok: true; user: User }>('/api/auth/setup', { pin, username }),
@@ -124,9 +137,18 @@ export const coverUrl = (albumId: number | null | undefined, has?: number | bool
 export const trackCoverUrl = (trackId: number, size?: CoverSize) =>
   `/api/cover/track/${trackId}${size ? `?size=${size}` : ''}`;
 
-export const streamUrl = (trackId: number, opts?: { quality?: 'flac' | 'aac256' | 'aac128'; t?: number }) => {
+export interface StreamUrlOptions {
+  quality?: 'flac' | 'aac256' | 'aac128';
+  variant?: 'raw' | 'flac';
+  sid?: string;
+  t?: number;
+}
+
+export const streamUrl = (trackId: number, opts?: StreamUrlOptions) => {
   const params = new URLSearchParams();
   if (opts?.quality) params.set('quality', opts.quality);
+  if (opts?.variant) params.set('variant', opts.variant);
+  if (opts?.sid) params.set('sid', opts.sid);
   if (opts?.t) params.set('t', String(opts.t));
   const qs = params.toString();
   return `/api/stream/${trackId}${qs ? `?${qs}` : ''}`;

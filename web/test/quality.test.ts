@@ -10,9 +10,11 @@ import {
   resolveAutoQuality,
   resolveEffectiveQuality,
   shouldPrefetchNext,
+  shouldWarmNextFlac,
   type NetworkSnapshot,
   type QualityTrackHint
 } from '../src/lib/quality.js';
+import { streamUrl } from '../src/api/index.js';
 
 function makeTrack(overrides: Partial<QualityTrackHint> = {}): QualityTrackHint {
   return {
@@ -149,7 +151,79 @@ describe('web bit-exact lossless quality selection', () => {
     assert.equal(isSeekableQuality('aac128'), false);
   });
 
-  it('gates next-track prefetch on buffering, runway, and network quality', () => {
+  it('warms next-track server FLAC cache across Safari/mobile when <45s remain without contesting active buffering', () => {
+    // Eligible WAV on iOS Safari with <45s remaining and healthy buffer
+    assert.equal(
+      shouldWarmNextFlac(IOS_MOBILE_UNKNOWN_NET, {
+        isBuffering: false,
+        bufferedAheadSec: 6,
+        remainingSec: 38,
+        effectiveNextQuality: 'flac',
+        canTranscodeFlac: true
+      }),
+      true
+    );
+
+    // Too early (>= 45s remaining)
+    assert.equal(
+      shouldWarmNextFlac(IOS_MOBILE_UNKNOWN_NET, {
+        isBuffering: false,
+        bufferedAheadSec: 20,
+        remainingSec: 60,
+        effectiveNextQuality: 'flac',
+        canTranscodeFlac: true
+      }),
+      false
+    );
+
+    // Never warm while current track is actively buffering
+    assert.equal(
+      shouldWarmNextFlac(CELLULAR_4G, {
+        isBuffering: true,
+        bufferedAheadSec: 12,
+        remainingSec: 30,
+        effectiveNextQuality: 'flac',
+        canTranscodeFlac: true
+      }),
+      false
+    );
+
+    // On 2G, skip warming mid-buffer, but allow once current track is buffered to the end
+    assert.equal(
+      shouldWarmNextFlac(VERY_SLOW_2G, {
+        isBuffering: false,
+        bufferedAheadSec: 10,
+        remainingSec: 30,
+        effectiveNextQuality: 'flac',
+        canTranscodeFlac: true
+      }),
+      false
+    );
+    assert.equal(
+      shouldWarmNextFlac(VERY_SLOW_2G, {
+        isBuffering: false,
+        bufferedAheadSec: 18,
+        remainingSec: 18,
+        effectiveNextQuality: 'flac',
+        canTranscodeFlac: true
+      }),
+      true
+    );
+
+    // Non-FLAC-target or standard FLAC passthrough does not need server warming
+    assert.equal(
+      shouldWarmNextFlac(WIFI_DESKTOP, {
+        isBuffering: false,
+        bufferedAheadSec: 20,
+        remainingSec: 30,
+        effectiveNextQuality: 'lossless',
+        canTranscodeFlac: true
+      }),
+      false
+    );
+  });
+
+  it('gates next-track byte prefetch on buffering, runway, network quality, and FLAC cache readiness', () => {
     assert.deepEqual(
       shouldPrefetchNext(WIFI_DESKTOP, {
         isBuffering: true,
@@ -165,6 +239,28 @@ describe('web bit-exact lossless quality selection', () => {
         bufferedAheadSec: 4,
         effectiveNextQuality: 'lossless',
         cachesPartialResponses: true
+      }),
+      { allow: false, rangeBytes: 0 }
+    );
+    // Near track end (buffered to EOF), 4s left is completely buffered so prefetch is allowed
+    assert.deepEqual(
+      shouldPrefetchNext(WIFI_DESKTOP, {
+        isBuffering: false,
+        bufferedAheadSec: 4,
+        remainingSec: 4,
+        effectiveNextQuality: 'lossless',
+        cachesPartialResponses: true
+      }),
+      { allow: true, rangeBytes: PREFETCH_BYTES_FAST }
+    );
+    // Never byte-prefetch quality=flac into Chromium HTTP cache before server FLAC is ready
+    assert.deepEqual(
+      shouldPrefetchNext(CELLULAR_4G, {
+        isBuffering: false,
+        bufferedAheadSec: 15,
+        effectiveNextQuality: 'flac',
+        cachesPartialResponses: true,
+        nextFlacCached: false
       }),
       { allow: false, rangeBytes: 0 }
     );
@@ -191,7 +287,8 @@ describe('web bit-exact lossless quality selection', () => {
         isBuffering: false,
         bufferedAheadSec: 15,
         effectiveNextQuality: 'flac',
-        cachesPartialResponses: true
+        cachesPartialResponses: true,
+        nextFlacCached: true
       }),
       { allow: true, rangeBytes: PREFETCH_BYTES_CONSTRAINED }
     );
@@ -215,13 +312,21 @@ describe('web bit-exact lossless quality selection', () => {
     );
   });
 
-  it('formats activeQualityLabel truthfully with exact source bit depth and sample rate', () => {
+  it('formats activeQualityLabel truthfully for cold raw lossless vs cached FLAC and builds pinned streamUrls', () => {
     const hiResFlac = makeTrack({ codec: 'FLAC', bit_depth: 24, sample_rate: 96_000 });
-    const hiResWav = makeTrack({ codec: 'PCM', bit_depth: 24, sample_rate: 96_000 });
+    const hiResWav = makeTrack({ codec: 'PCM', bit_depth: 24, sample_rate: 192_000 });
+
+    // Cold cache miss on WAV: activeQuality='lossless' shows raw 24/192 (not FLAC)
+    assert.equal(activeQualityLabel(hiResWav, 'lossless'), '24/192');
+    // Warm cache hit on WAV: activeQuality='flac' shows FLAC 24/192
+    assert.equal(activeQualityLabel(hiResWav, 'flac'), 'FLAC 24/192');
     assert.equal(activeQualityLabel(hiResFlac, 'lossless'), '24/96');
     assert.equal(activeQualityLabel(hiResFlac, 'flac'), '24/96');
-    assert.equal(activeQualityLabel(hiResWav, 'flac'), 'FLAC 24/96');
     assert.equal(activeQualityLabel(hiResFlac, 'aac256'), 'AAC 256k');
     assert.equal(activeQualityLabel(hiResFlac, 'aac128'), 'AAC 128k');
+
+    assert.equal(streamUrl(12), '/api/stream/12');
+    assert.equal(streamUrl(12, { quality: 'flac', sid: 's1' }), '/api/stream/12?quality=flac&sid=s1');
+    assert.equal(streamUrl(12, { quality: 'flac', variant: 'flac' }), '/api/stream/12?quality=flac&variant=flac');
   });
 });

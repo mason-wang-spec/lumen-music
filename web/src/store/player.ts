@@ -3,11 +3,14 @@ import { persist } from 'zustand/middleware';
 import type { Track } from '../api/types';
 import { api, streamUrl } from '../api';
 import {
+  PREFETCH_NEXT_WINDOW_SEC,
+  WARM_NEXT_WINDOW_SEC,
   canBitExactFlac,
   isSeekableQuality,
   readNetworkSnapshot,
   resolveEffectiveQuality,
   shouldPrefetchNext,
+  shouldWarmNextFlac,
   type EffectiveQuality,
   type Quality
 } from '../lib/quality';
@@ -29,6 +32,7 @@ interface PlayerState {
   shuffle: boolean;
   quality: Quality;
   activeQuality: EffectiveQuality;
+  flacPending: boolean;
   shuffleOrder: number[]; // queue indices in shuffled order
   shuffleCursor: number;
 
@@ -53,7 +57,7 @@ interface PlayerState {
   _setDuration: (d: number) => void;
   _setIsPlaying: (p: boolean) => void;
   _setBuffering: (b: boolean) => void;
-  _setActiveQuality: (q: EffectiveQuality) => void;
+  _setActiveQuality: (q: EffectiveQuality, flacPending?: boolean) => void;
 }
 
 export const audio = new Audio();
@@ -165,6 +169,14 @@ export function ensureConfig(): Promise<void> {
   return configPromise;
 }
 
+// Tracks whose bit-exact FLAC cache is known to be warm on the server so warm
+// plays and Chromium byte-range prefetches can use stable `?quality=flac&variant=flac` URLs.
+const knownCachedFlacIds = new Set<number>();
+let sidCounter = 0;
+function createPlaybackSid(): string {
+  return `${Date.now().toString(36)}-${(++sidCounter).toString(36)}`;
+}
+
 // Tracks the most-recent track id we tried to play so stale `play()` promises
 // from rapid track-switching can be ignored when they finally resolve/reject.
 let loadGeneration = 0;
@@ -183,7 +195,8 @@ let nudgedCurrentStall = false;
 function setSource(
   trackId: number,
   quality: EffectiveQuality,
-  offset: number
+  offset: number,
+  gen: number
 ) {
   // Tear down the previous load FIRST. Without this, rapid track switches
   // can leave the prior fetch + media decoder in mid-teardown when we kick
@@ -195,18 +208,65 @@ function setSource(
   // element addressable.
   audio.removeAttribute('src');
   try { audio.load(); } catch { /* */ }
-  activeQuality = quality;
   baseOffset = isSeekableQuality(quality) ? 0 : offset;
   nudgedCurrentStall = false;
-  usePlayer.getState()._setActiveQuality(quality);
 
   if (quality === 'lossless') {
+    activeQuality = 'lossless';
+    usePlayer.getState()._setActiveQuality('lossless', false);
     audio.src = streamUrl(trackId);
-  } else if (quality === 'flac') {
-    audio.src = streamUrl(trackId, { quality: 'flac' });
-  } else {
-    audio.src = streamUrl(trackId, { quality, t: offset });
+    return;
   }
+
+  if (quality === 'flac') {
+    if (knownCachedFlacIds.has(trackId)) {
+      activeQuality = 'flac';
+      usePlayer.getState()._setActiveQuality('flac', false);
+      audio.src = streamUrl(trackId, { quality: 'flac', variant: 'flac' });
+      // Verify asynchronously in case server LRU cache evicted this track.
+      api.streamVariant(trackId, { quality: 'flac' })
+        .then((info) => {
+          if (gen !== loadGeneration) return;
+          if (!info.cached) {
+            knownCachedFlacIds.delete(trackId);
+            activeQuality = 'lossless';
+            usePlayer.getState()._setActiveQuality('lossless', info.eligible);
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
+    // Cold/unknown FLAC cache state: assign a unique per-playback `sid` so the
+    // server pins every Range chunk of this playback (including iOS Safari's
+    // initial `bytes=0-1` probe and mid-track continuations) to one consistent
+    // byte representation even when background FLAC transcoding finishes mid-song.
+    // Keep `audio.src` + `audio.play()` synchronous so mobile user-activation
+    // and lock-screen background auto-advance never get blocked by a network await.
+    const sid = createPlaybackSid();
+    activeQuality = 'lossless';
+    usePlayer.getState()._setActiveQuality('lossless', false);
+    audio.src = streamUrl(trackId, { quality: 'flac', sid });
+
+    api.streamVariant(trackId, { quality: 'flac', sid })
+      .then((info) => {
+        if (gen !== loadGeneration) return;
+        if (info.quality === 'flac') {
+          knownCachedFlacIds.add(trackId);
+          activeQuality = 'flac';
+          usePlayer.getState()._setActiveQuality('flac', false);
+        } else {
+          activeQuality = 'lossless';
+          usePlayer.getState()._setActiveQuality('lossless', info.eligible);
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+
+  activeQuality = quality;
+  usePlayer.getState()._setActiveQuality(quality, false);
+  audio.src = streamUrl(trackId, { quality, t: offset });
 }
 
 function resolveQualityForTrack(track?: Track | null): EffectiveQuality {
@@ -220,7 +280,7 @@ function resolveQualityForTrack(track?: Track | null): EffectiveQuality {
 
 function startTrackSource(track: Track, gen: number) {
   const quality = resolveQualityForTrack(track);
-  setSource(track.id, quality, 0);
+  setSource(track.id, quality, 0, gen);
   // Don't keep retrying on stale errors — only the latest load wins.
   audio.play().catch((err) => {
     if (gen !== loadGeneration) return; // a newer track is already underway
@@ -235,7 +295,9 @@ function loadAndPlay(track: Track) {
   ensureAudioGraph();
   const gen = ++loadGeneration;
   resetRecovery();
+  warmedThisTrack = false;
   prefetchedThisTrack = false;
+  checkedPrefetchFlacThisTrack = false;
 
   // If server transcoding capability hasn't resolved yet and the user's mode
   // can use bit-exact FLAC or explicit AAC, wait for /api/config before picking
@@ -264,7 +326,7 @@ function reloadAtPosition(
   const gen = ++loadGeneration;
   resetRecovery();
   if (isSeekableQuality(quality)) {
-    setSource(track.id, quality, 0);
+    setSource(track.id, quality, 0, gen);
     if (pos > 0 && Number.isFinite(pos)) {
       usePlayer.setState({ currentTime: pos });
       const restore = () => {
@@ -275,7 +337,7 @@ function reloadAtPosition(
       audio.addEventListener('loadedmetadata', restore);
     }
   } else {
-    setSource(track.id, quality, pos);
+    setSource(track.id, quality, pos, gen);
     // No timeupdate until data arrives — reflect the target position right away.
     usePlayer.setState({ currentTime: pos });
   }
@@ -349,11 +411,13 @@ function scheduleRetry(track: Track) {
 
 function retryLoad(track: Track, gen: number) {
   const pos = recoveryPosition;
-  const q = activeQuality;
+  // Re-resolve desired quality so a full element reset after a cellular drop
+  // can seamlessly adopt a newly completed cached FLAC at `pos`.
+  const q = resolveQualityForTrack(track);
   if (!isSeekableQuality(q)) {
-    setSource(track.id, q, pos);
+    setSource(track.id, q, pos, gen);
   } else {
-    setSource(track.id, q, 0);
+    setSource(track.id, q, 0, gen);
     // With preload='metadata' and 2 MiB bounded Range chunks, seeking on
     // loadedmetadata immediately jumps to a Range request at `pos` instead of
     // re-downloading the track from byte 0.
@@ -380,15 +444,23 @@ function retryLoad(track: Track, gen: number) {
 function resetPlaybackState() {
   loadGeneration++;
   resetRecovery();
+  warmedThisTrack = false;
+  prefetchedThisTrack = false;
+  checkedPrefetchFlacThisTrack = false;
   baseOffset = 0;
   activeQuality = 'lossless';
-  usePlayer.getState()._setActiveQuality('lossless');
+  usePlayer.getState()._setActiveQuality('lossless', false);
 }
 
-// --- Next-track prefetch ---
-// Near the end of a track, warm the HTTP cache (and server bit-exact flac cache)
-// with the first chunk of the next track when bandwidth and buffer runway permit.
+// --- Next-track cache warming & prefetch ---
+// 1. `warmedThisTrack`: <45s left, zero-audio-byte `POST /api/stream/:id/warm`
+//    on all browsers (including iOS Safari) so the server pre-transcodes the
+//    next track's bit-exact FLAC before the current song ends.
+// 2. `prefetchedThisTrack`: <20s left on Chromium, HTTP 206 byte-range prefetch
+//    of the first 512 KiB / 1 MiB once the target file is ready.
+let warmedThisTrack = false;
 let prefetchedThisTrack = false;
+let checkedPrefetchFlacThisTrack = false;
 
 function peekNextTrack(): Track | null {
   const { queue, index, repeat, shuffle, shuffleOrder, shuffleCursor } = usePlayer.getState();
@@ -432,6 +504,7 @@ export const usePlayer = create<PlayerState>()(
       // uncompressed/non-FLAC PCM lossless sources.
       quality: 'auto',
       activeQuality: 'lossless',
+      flacPending: false,
       shuffleOrder: [],
       shuffleCursor: 0,
 
@@ -592,11 +665,34 @@ export const usePlayer = create<PlayerState>()(
         const applySwitch = () => {
           if (currentTrack()?.id !== track.id) return;
           const resolved = resolveQualityForTrack(track);
-          if (resolved !== activeQuality) {
-            const pos = baseOffset + audio.currentTime;
-            const resume = get().isPlaying || !audio.paused;
-            reloadAtPosition(track, resolved, pos, resume);
+          if (resolved === activeQuality) {
+            if (resolved === 'lossless') set({ flacPending: false });
+            return;
           }
+          // When switching from raw lossless to `flac` while FLAC isn't cached
+          // yet, trigger background warming first and only reload `<audio>`
+          // immediately if the FLAC cache is already ready (avoiding a needless
+          // glitch back onto raw lossless).
+          if (resolved === 'flac' && activeQuality === 'lossless' && !knownCachedFlacIds.has(track.id)) {
+            api.warmStream(track.id)
+              .then((res) => {
+                if (currentTrack()?.id !== track.id) return;
+                if (resolveQualityForTrack(track) !== 'flac') return;
+                if (res.status === 'cached') {
+                  knownCachedFlacIds.add(track.id);
+                  const pos = baseOffset + audio.currentTime;
+                  const resume = get().isPlaying || !audio.paused;
+                  reloadAtPosition(track, 'flac', pos, resume);
+                } else if (res.status === 'warming') {
+                  set({ flacPending: true });
+                }
+              })
+              .catch(() => {});
+            return;
+          }
+          const pos = baseOffset + audio.currentTime;
+          const resume = get().isPlaying || !audio.paused;
+          reloadAtPosition(track, resolved, pos, resume);
         };
 
         if (serverTranscoding === null && q !== 'lossless') {
@@ -655,7 +751,7 @@ export const usePlayer = create<PlayerState>()(
       _setDuration(d) { set({ duration: d }); },
       _setIsPlaying(p) { set({ isPlaying: p }); },
       _setBuffering(b) { set({ isBuffering: b }); },
-      _setActiveQuality(q) { set({ activeQuality: q }); }
+      _setActiveQuality(q, flacPending = false) { set({ activeQuality: q, flacPending }); }
     }),
     {
       name: 'lumen-player',
@@ -731,7 +827,7 @@ audio.addEventListener('error', () => {
 // Recovery never downgrades bit depth or sample rate and avoids restarting from
 // byte 0:
 // 1. In 'auto' mode on a raw uncompressed/bloated source (e.g. WAV), switch to
-//    cached bit-exact FLAC at the exact current timestamp.
+//    cached bit-exact FLAC at the exact current timestamp once ready.
 // 2. On seekable streams with metadata already loaded, nudge `currentTime` in
 //    place to trigger a fresh Range fetch at the current offset without tearing
 //    down `<audio>`.
@@ -757,9 +853,25 @@ function startWatchdog() {
       serverTranscoding === true &&
       canBitExactFlac(track)
     ) {
-      const pos = baseOffset + audio.currentTime;
-      reloadAtPosition(track, 'flac', pos, true);
-      return;
+      if (knownCachedFlacIds.has(track.id)) {
+        const pos = baseOffset + audio.currentTime;
+        reloadAtPosition(track, 'flac', pos, true);
+        return;
+      }
+      // Probe/warm in background; if FLAC already finished caching, switch to
+      // it immediately at the current timestamp. Otherwise fall through to the
+      // non-destructive Range nudge so we don't tear down `<audio>` for nothing.
+      const gen = loadGeneration;
+      api.warmStream(track.id)
+        .then((res) => {
+          if (gen !== loadGeneration || currentTrack()?.id !== track.id) return;
+          if (res.status === 'cached' && activeQuality === 'lossless' && usePlayer.getState().quality === 'auto') {
+            knownCachedFlacIds.add(track.id);
+            const pos = baseOffset + audio.currentTime;
+            reloadAtPosition(track, 'flac', pos, true);
+          }
+        })
+        .catch(() => {});
     }
 
     if (
@@ -840,32 +952,89 @@ audio.addEventListener('timeupdate', () => {
   } catch { /* */ }
 });
 
-// Prefetch trigger: once per track, when less than 20s remain AND the current
-// track has healthy buffer runway on a non-constrained connection. Only Chromium
-// stores and reuses partial (206) responses from its HTTP cache — on Safari
-// and Firefox the prefetched bytes would be thrown away.
+// Next-track server warming (<45s remaining, all browsers) and Chromium HTTP
+// 206 byte-range prefetch (<20s remaining).
 const cachesPartialResponses = typeof (window as any).chrome !== 'undefined';
 audio.addEventListener('timeupdate', () => {
-  if (prefetchedThisTrack || !cachesPartialResponses) return;
+  if (warmedThisTrack && (prefetchedThisTrack || !cachesPartialResponses)) return;
   const dur = resolveDuration();
   if (!Number.isFinite(dur) || dur <= 0) return;
-  if (dur - (baseOffset + audio.currentTime) >= 20) return;
+  const remainingSec = dur - (baseOffset + audio.currentTime);
+  if (remainingSec >= WARM_NEXT_WINDOW_SEC) return;
+
   const cur = currentTrack();
   const next = peekNextTrack();
   if (!next || next.id === cur?.id) return;
 
+  const net = readNetworkSnapshot(isMobile);
   const nextQ = resolveQualityForTrack(next);
-  const decision = shouldPrefetchNext(readNetworkSnapshot(isMobile), {
-    isBuffering: usePlayer.getState().isBuffering,
-    bufferedAheadSec: bufferedAheadSeconds(),
+  const isBuffering = usePlayer.getState().isBuffering;
+  const bufferedAheadSec = bufferedAheadSeconds();
+
+  if (
+    !warmedThisTrack &&
+    shouldWarmNextFlac(net, {
+      isBuffering,
+      bufferedAheadSec,
+      remainingSec,
+      effectiveNextQuality: nextQ,
+      canTranscodeFlac: canBitExactFlac(next)
+    })
+  ) {
+    warmedThisTrack = true;
+    api.warmStream(next.id)
+      .then((res) => {
+        if (res.status === 'cached') {
+          knownCachedFlacIds.add(next.id);
+        }
+      })
+      .catch(() => {});
+  }
+
+  if (prefetchedThisTrack || !cachesPartialResponses || remainingSec >= PREFETCH_NEXT_WINDOW_SEC) {
+    return;
+  }
+
+  // If `warmStream` at t-45s was still warming, check once at t-20s whether the
+  // server finished caching FLAC so Chromium can byte-prefetch the FLAC header.
+  if (nextQ === 'flac' && !knownCachedFlacIds.has(next.id) && !checkedPrefetchFlacThisTrack) {
+    checkedPrefetchFlacThisTrack = true;
+    api.streamVariant(next.id, { quality: 'flac' })
+      .then((info) => {
+        if (!info.cached || prefetchedThisTrack) return;
+        knownCachedFlacIds.add(next.id);
+        const freshDecision = shouldPrefetchNext(readNetworkSnapshot(isMobile), {
+          isBuffering: usePlayer.getState().isBuffering,
+          bufferedAheadSec: bufferedAheadSeconds(),
+          remainingSec: resolveDuration() - (baseOffset + audio.currentTime),
+          effectiveNextQuality: 'flac',
+          cachesPartialResponses,
+          nextFlacCached: true
+        });
+        if (!freshDecision.allow) return;
+        prefetchedThisTrack = true;
+        fetch(streamUrl(next.id, { quality: 'flac', variant: 'flac' }), {
+          headers: { Range: `bytes=0-${freshDecision.rangeBytes - 1}` },
+          credentials: 'include'
+        }).catch(() => {});
+      })
+      .catch(() => {});
+    return;
+  }
+
+  const decision = shouldPrefetchNext(net, {
+    isBuffering,
+    bufferedAheadSec,
+    remainingSec,
     effectiveNextQuality: nextQ,
-    cachesPartialResponses
+    cachesPartialResponses,
+    nextFlacCached: nextQ === 'flac' ? knownCachedFlacIds.has(next.id) : true
   });
   if (!decision.allow) return;
 
   prefetchedThisTrack = true;
   const url = nextQ === 'flac'
-    ? streamUrl(next.id, { quality: 'flac' })
+    ? streamUrl(next.id, { quality: 'flac', variant: 'flac' })
     : streamUrl(next.id);
   fetch(url, {
     headers: { Range: `bytes=0-${decision.rangeBytes - 1}` },
